@@ -28,7 +28,7 @@ The first build creates a local signing identity. Later builds reuse the identit
 
 The [macOS workflow](.github/workflows/macos.yml) tests and builds branch pushes and pull requests in parallel. It checks signing, packaging and version increments. Once the commit passes CI on `main`, push an increasing `vMAJOR.MINOR.PATCH` tag.
 
-With the repository variable `MODAPASTE_LOCAL_SIGNING=true`, sign and publish from the same commit locally. Set `GITHUB_REF_NAME` to the tag and `MODAPASTE_OUTPUT_DIR` to the output directory. Run `Scripts/release-version.sh` with the tag and the previous `appcast.xml` path (use `--first` for the first release), followed by `build.sh`, `Scripts/appcast.sh` and `Scripts/publish.sh`, all with Bash. The workflow verifies the public downloads after publication.
+With the repository variable `MODAPASTE_LOCAL_SIGNING=true`, sign and publish from the same commit locally. Set `MODAPASTE_OUTPUT_DIR` to the output directory and run `local-release.sh` from [`ModaInnovation/.github`](https://github.com/ModaInnovation/.github) with the tag and the previous `appcast.xml` path (use `--first` for the first release). The workflow verifies the public downloads after publication.
 
 For GitHub-hosted signing, remove that variable and configure `MODAPASTE_KEYCHAIN_BASE64`, `MODAPASTE_KEYCHAIN_PASSWORD`, `MODAPASTE_SIGNING_CERT_SHA256` and `SPARKLE_PRIVATE_KEY` in the `macos-release` environment. Pushing the tag then triggers automatic publication.
 

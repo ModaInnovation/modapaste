@@ -28,7 +28,7 @@ modaPaste 使用 Swift、AppKit、SwiftUI 和 Sparkle 2.11.0。需要搭载 Appl
 
 [macOS 工作流](.github/workflows/macos.yml) 在分支推送和 PR 上并行测试、编译，并验证签名、打包和版本递增。发布前先确认对应提交通过了 `main` 检查，再推送递增的 `v主版本.次版本.修订号` 标签。
 
-仓库变量 `MODAPASTE_LOCAL_SIGNING=true` 时，在同一提交上用本机密钥签名并发布。设置 `GITHUB_REF_NAME` 为版本标签，`MODAPASTE_OUTPUT_DIR` 为产物目录。依次用 Bash 运行 `Scripts/release-version.sh`（传入标签和上一版 `appcast.xml` 路径，首发时将路径替换为 `--first`）、`build.sh`、`Scripts/appcast.sh` 和 `Scripts/publish.sh`。发布后，工作流会验证公开下载文件。
+仓库变量 `MODAPASTE_LOCAL_SIGNING=true` 时，在同一提交上用本机密钥签名并发布。设置 `MODAPASTE_OUTPUT_DIR` 为产物目录，调用 [`ModaInnovation/.github`](https://github.com/ModaInnovation/.github) 中的 `scripts/macos/local-release.sh`（传入版本标签与上一版 `appcast.xml` 路径，首发时传入 `--first`）。发布后，工作流会验证公开下载文件。
 
 使用 GitHub 托管签名时，移除上述变量并在 `macos-release` 环境配置 `MODAPASTE_KEYCHAIN_BASE64`、`MODAPASTE_KEYCHAIN_PASSWORD`、`MODAPASTE_SIGNING_CERT_SHA256` 和 `SPARKLE_PRIVATE_KEY`。推送标签会触发自动发布。
 
