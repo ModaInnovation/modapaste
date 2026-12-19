@@ -13,28 +13,27 @@ permissions:
   contents: read
   actions: read
 
-# 灰度验证阶段暂指 ModaInnovation/.github PR #1 提交 SHA；
-# 待 ModaInnovation/.github#1 合并后，将下列 @ref 与 infra_ref 统一切换为 main 合并后的固定提交 SHA。
+# 锁定至 ModaInnovation/.github main 合并提交 SHA，确保工作流与共享脚本版本一致。
 jobs:
   ci:
     if: github.ref_type != 'tag' && github.event_name != 'release'
-    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@514bd4ccb04d9079e5c5be9f1db7a16e91722831
+    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@ba15abdaaaf92920cf18a5378ed4285e8c4420cc
     with:
       extra_resources: 'Outfit.ttf Outfit-OFL.txt'
-      infra_ref: 514bd4ccb04d9079e5c5be9f1db7a16e91722831
+      infra_ref: ba15abdaaaf92920cf18a5378ed4285e8c4420cc
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'ModaInnovation/modapaste' && vars.MODAPASTE_LOCAL_SIGNING != 'true'
     permissions:
       contents: write
       actions: read
-    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@514bd4ccb04d9079e5c5be9f1db7a16e91722831
+    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@ba15abdaaaf92920cf18a5378ed4285e8c4420cc
     with:
       extra_resources: 'Outfit.ttf Outfit-OFL.txt'
       keychain_base64_secret: MODAPASTE_KEYCHAIN_BASE64
       keychain_password_secret: MODAPASTE_KEYCHAIN_PASSWORD
       signing_cert_sha256_secret: MODAPASTE_SIGNING_CERT_SHA256
-      infra_ref: 514bd4ccb04d9079e5c5be9f1db7a16e91722831
+      infra_ref: ba15abdaaaf92920cf18a5378ed4285e8c4420cc
     secrets: inherit
 
   verify-downloads:
@@ -43,7 +42,7 @@ jobs:
     if: ${{ !cancelled() && (needs.release.result == 'success' || github.event_name == 'release') }}
     permissions:
       contents: read
-    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@514bd4ccb04d9079e5c5be9f1db7a16e91722831
+    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@ba15abdaaaf92920cf18a5378ed4285e8c4420cc
     with:
       extra_download_urls: 'https://modainnovation.com/modapaste/download'
-      infra_ref: 514bd4ccb04d9079e5c5be9f1db7a16e91722831
+      infra_ref: ba15abdaaaf92920cf18a5378ed4285e8c4420cc
