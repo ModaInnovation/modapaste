@@ -1,6 +1,8 @@
 import AppKit
 import Carbon.HIToolbox
-import ServiceManagement
+import ModaAppCore
+import ModaDesign
+import ModaUpdate
 import SwiftUI
 
 final class PastePanel: NSPanel {
@@ -13,30 +15,37 @@ final class PastePanel: NSPanel {
 final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDelegate {
     let library = ClipboardLibrary()
     let shortcuts = ShortcutMonitor()
+    let loginItem = LoginItemController()
     @Published var query = ""
     @Published var filter: PasteFilter = .all
     @Published var settingsPage: SettingsPage = .clipboard
-    @Published private(set) var login = SMAppService.mainApp.status
     @Published private(set) var pasteAccess = CGPreflightPostEventAccess()
 
     private var status: NSStatusItem?
     private var panel: PastePanel?
-    private var settings: SettingsWindow?
+    private var settings: ModaSettingsWindow?
     private var targetApp: NSRunningApplication?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let launch = AppLaunch.current()
+        guard launch.claimInstance() else { exit(0) }
+
         NSApp.setActivationPolicy(.accessory)
         makeStatusItem()
         library.start()
         UpdateCenter.shared.start()
         shortcuts.perform = { [weak self] in self?.togglePanel() }
         shortcuts.start()
-        NotificationCenter.default.addObserver(self, selector: #selector(refreshLanguage),
-                                               name: NSLocale.currentLocaleDidChangeNotification, object: nil)
+
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(refreshSystemLocale),
+                           name: NSLocale.currentLocaleDidChangeNotification, object: nil)
+        center.addObserver(self, selector: #selector(updateWindowTitle),
+                           name: ModaLocale.changedNotification, object: nil)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showPanel()
+        showSettings()
         return true
     }
 
@@ -46,14 +55,18 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
         NotificationCenter.default.removeObserver(self)
     }
 
-    @objc private func refreshLanguage() {
-        _ = AppLocale.shared.refresh()
+    @objc private func refreshSystemLocale() {
+        _ = ModaLocale.shared.refresh()
+        updateWindowTitle()
+    }
+
+    @objc private func updateWindowTitle() {
         settings?.title = tr("modaPaste 设置", "modaPaste Settings")
     }
 
     private func makeStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = Theme.menuBarIcon
+        item.button?.image = PasteAssets.menuBarIcon
         item.button?.target = self
         item.button?.action = #selector(statusClicked(_:))
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -117,13 +130,24 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
         closePanel()
         settingsPage = page
         refreshPasteAccess()
+        loginItem.refresh()
         if settings == nil {
-            settings = SettingsWindow(controller: self)
-            settings?.delegate = self
+            settings = ModaSettingsWindow(
+                title: tr("modaPaste 设置", "modaPaste Settings"),
+                tabCount: SettingsPage.allCases.count,
+                onSelectTabIndex: { [weak self] index in
+                    guard let self, SettingsPage.allCases.indices.contains(index) else { return }
+                    self.settingsPage = SettingsPage.allCases[index]
+                },
+                onDidBecomeKey: { [weak self] in
+                    self?.refreshPasteAccess()
+                    self?.loginItem.refresh()
+                }
+            ) {
+                SettingsView(controller: self).appLocale()
+            }
         }
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        settings?.makeKeyAndOrderFront(nil)
+        settings?.present()
     }
 
     @objc private func checkUpdates() {
@@ -149,16 +173,6 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
         }
     }
 
-    func setLogin(_ enabled: Bool) {
-        do {
-            if enabled { try SMAppService.mainApp.register() }
-            else { try SMAppService.mainApp.unregister() }
-        } catch {
-            // 在从源码运行时，系统可能还没有可注册的应用包。
-        }
-        login = SMAppService.mainApp.status
-    }
-
     func refreshPasteAccess() {
         pasteAccess = CGPreflightPostEventAccess()
     }
@@ -171,7 +185,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func makePanel() -> PastePanel? {
-        let host = NSHostingView(rootView: PastePanelView(controller: self, library: library))
+        let host = NSHostingView(rootView: PastePanelView(controller: self, library: library).appLocale())
         host.sizingOptions = []
         let panel = PastePanel(contentRect: CGRect(origin: .zero, size: PastePanel.preferredSize),
                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -209,11 +223,6 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
         let top = min(buttonFrame?.minY ?? visible.maxY, visible.maxY)
         let y = max(visible.minY + 10, top - size.height - 8)
         panel.setFrame(CGRect(origin: CGPoint(x: x, y: y), size: size), display: true)
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        guard notification.object as AnyObject? === settings else { return }
-        NSApp.setActivationPolicy(.accessory)
     }
 
     private static func sendPasteCommand() {
