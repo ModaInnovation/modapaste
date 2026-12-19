@@ -1,0 +1,137 @@
+name: macOS
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*.*.*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+  MODAPASTE_PREBUILT: ${{ github.workspace }}/.build/bin/modaPaste
+
+jobs:
+  ci:
+    if: github.ref_type != 'tag'
+    runs-on: macos-15
+    concurrency:
+      group: ci-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: true
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: 并行测试和编译，手动演练时优先复用主分支产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash Scripts/ci-prepare.sh ${{ github.event_name == 'workflow_dispatch' && '--reuse' || '' }}
+      - name: 使用临时签名验证打包和更新清单
+        env:
+          MODAPASTE_SIGNING_DIR: ${{ runner.temp }}/ci-signing
+        run: |
+          ./setup-signing.sh
+          bash Scripts/runner-signing.sh
+          bash Tests/release.sh
+      - name: 保存通过验证的主分支程序
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: modapaste-arm64
+          path: ${{ env.MODAPASTE_PREBUILT }}
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'ModaInnovation/modapaste'
+    runs-on: macos-15
+    timeout-minutes: 20
+    environment: macos-release
+    concurrency:
+      group: macos-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      MODAPASTE_SIGNING_DIR: ${{ github.workspace }}/.build/signing
+      MODAPASTE_OUTPUT_DIR: ${{ github.workspace }}/.build/release
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: 校验标签并获取上次发布的清单
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_REF}^{commit}")"
+          releases=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName --limit 1)
+          if [[ $(jq -e 'length' <<< "$releases") == 0 ]]; then
+            echo 'PREVIOUS_FEED=--first' >> "$GITHUB_ENV"
+          else
+            gh release download --pattern appcast.xml --dir "$RUNNER_TEMP"
+            echo "PREVIOUS_FEED=$RUNNER_TEMP/appcast.xml" >> "$GITHUB_ENV"
+          fi
+      - name: 校验同一提交的主分支产物，未命中时重新测试和编译
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash Scripts/ci-prepare.sh --reuse
+      - name: 准备签名身份
+        env:
+          KEYCHAIN_BASE64: ${{ secrets.MODAPASTE_KEYCHAIN_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.MODAPASTE_KEYCHAIN_PASSWORD }}
+          SPARKLE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          SIGNING_CERT_SHA256: ${{ secrets.MODAPASTE_SIGNING_CERT_SHA256 }}
+        run: |
+          umask 077
+          : "${KEYCHAIN_BASE64:?缺少签名钥匙串}"
+          : "${KEYCHAIN_PASSWORD:?缺少钥匙串密码}"
+          : "${SPARKLE_KEY:?缺少更新签名密钥}"
+          : "${SIGNING_CERT_SHA256:?缺少正式签名证书 SHA-256 指纹}"
+          mkdir -p "$MODAPASTE_SIGNING_DIR"
+          cd "$MODAPASTE_SIGNING_DIR"
+          printf '%s' "$KEYCHAIN_BASE64" | /usr/bin/base64 -D > modaPaste.keychain-db
+          printf '%s' "$KEYCHAIN_PASSWORD" > unlock
+          printf '%s' "$SPARKLE_KEY" > sparkle.ed25519
+          security find-certificate -c 'modaPaste Build Signing' -p "$PWD/modaPaste.keychain-db" > public.cer
+          expected=$(printf '%s' "$SIGNING_CERT_SHA256" | tr '[:lower:]' '[:upper:]')
+          actual=$(/usr/bin/openssl x509 -in public.cer -noout -fingerprint -sha256 | cut -d= -f2)
+          [[ "$actual" == "$expected" ]] || { echo '签名身份与正式证书不匹配。' >&2; exit 1; }
+          /usr/bin/openssl x509 -in public.cer -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':' > identity.sha1
+      - name: 构建并校验应用、安装包和更新清单
+        run: |
+          bash Scripts/release-version.sh "$GITHUB_REF_NAME" "$PREVIOUS_FEED"
+          bash Scripts/runner-signing.sh
+          ./build.sh
+          bash Scripts/appcast.sh
+      - name: 清理签名文件
+        if: always()
+        run: rm -rf -- "$MODAPASTE_SIGNING_DIR"
+      - name: 发布已校验的 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash Scripts/publish.sh
+
+  verify-downloads:
+    needs: release
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: 从 GitHub Release 下载并核对正式版
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash Tests/distribution.sh "$GITHUB_REF_NAME"

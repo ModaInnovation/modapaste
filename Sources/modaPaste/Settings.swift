@@ -114,6 +114,10 @@ struct SettingsView: View {
                             .foregroundStyle(Theme.quiet)
                     }
 
+                    section(tr("软件更新", "Software updates"), symbol: "arrow.triangle.2.circlepath") {
+                        UpdatePreferences()
+                    }
+
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle")
                         Text(tr("图片以 PNG 形式保存在本机。关闭自动保存后，应用退出时会清空历史记录。",

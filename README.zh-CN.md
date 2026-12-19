@@ -18,13 +18,19 @@ modaPaste 是一款本地优先的剪贴板管理工具，适用于搭载 Apple 
 
 ## 本机构建
 
-    swift test
-    swift build -c release
+modaPaste 使用 Swift、AppKit、SwiftUI 和 Sparkle 2.11.0。需要搭载 Apple 芯片、安装 Xcode 26.3 或更新版本并带有 macOS 15 SDK 的 Mac。
+
+    bash Tests/run.sh
+    ./setup-signing.sh
     ./build.sh
 
-`./build.sh` 会生成经过本机临时签名的 App 包和可拖入“应用程序”的 DMG，产物位于 `~/agent-output/apps/modaPaste/`。
+首次构建会创建本机签名身份，后续构建复用该身份。签名材料默认保存在 `~/agent-output/secrets/modaPaste/build`，App 包和 DMG 位于 `~/agent-output/apps/modaPaste`。可以通过 `MODAPASTE_SIGNING_DIR` 和 `MODAPASTE_OUTPUT_DIR` 覆盖路径。
 
-需要搭载 Apple 芯片、运行 macOS 15 或更高版本的 Mac。向其他 App 粘贴时使用 macOS 辅助功能输入事件。
+[macOS 工作流](.github/workflows/macos.yml) 会在分支推送和 PR 上并行运行测试与编译，并校验临时 App 签名、DMG、Sparkle 更新签名、首发版本、版本递增和下载完整性。在通过 `main` 检查的对应提交上推送递增的 `v主版本.次版本.修订号` 标签，工作流会创建 GitHub Release。
+
+`macos-release` 环境使用 `MODAPASTE_KEYCHAIN_BASE64`、`MODAPASTE_KEYCHAIN_PASSWORD`、`MODAPASTE_SIGNING_CERT_SHA256` 和 `SPARKLE_PRIVATE_KEY`。
+
+应用需要搭载 Apple 芯片、运行 macOS 15 或更高版本的 Mac。向其他 App 粘贴时使用 macOS 辅助功能输入事件。
 
 ## 许可证
 

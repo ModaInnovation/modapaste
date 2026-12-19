@@ -18,11 +18,17 @@ modaPaste is a small, local-first clipboard manager for Apple silicon Macs runni
 
 ## Build from source
 
-    swift test
-    swift build -c release
+modaPaste uses Swift, AppKit, SwiftUI and Sparkle 2.11.0. Use an Apple silicon Mac with Xcode 26.3 or newer and the macOS 15 SDK or later.
+
+    bash Tests/run.sh
+    ./setup-signing.sh
     ./build.sh
 
-`./build.sh` creates an ad-hoc signed app bundle and a drag-to-Applications DMG under `~/agent-output/apps/modaPaste/`.
+The first build creates a local signing identity. Later builds reuse the identity. The signing files go to `~/agent-output/secrets/modaPaste/build` and the app and DMG go to `~/agent-output/apps/modaPaste`. Override these paths with `MODAPASTE_SIGNING_DIR` and `MODAPASTE_OUTPUT_DIR`.
+
+The [macOS workflow](.github/workflows/macos.yml) runs tests and compilation in parallel on branch pushes and pull requests. It validates temporary app signing, DMG creation, Sparkle signatures, first-release setup, version upgrades and download integrity. Push an increasing `vMAJOR.MINOR.PATCH` tag after the corresponding `main` commit passes CI to create a GitHub Release.
+
+The `macos-release` environment uses `MODAPASTE_KEYCHAIN_BASE64`, `MODAPASTE_KEYCHAIN_PASSWORD`, `MODAPASTE_SIGNING_CERT_SHA256` and `SPARKLE_PRIVATE_KEY`.
 
 The app requires an Apple silicon Mac and macOS 15 or later. Pasting into another app uses macOS accessibility input events.
 

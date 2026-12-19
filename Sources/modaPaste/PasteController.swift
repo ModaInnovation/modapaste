@@ -27,6 +27,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
         NSApp.setActivationPolicy(.accessory)
         makeStatusItem()
         library.start()
+        UpdateCenter.shared.start()
         shortcuts.perform = { [weak self] in self?.togglePanel() }
         shortcuts.start()
         NotificationCenter.default.addObserver(self, selector: #selector(refreshLanguage),
@@ -68,6 +69,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
         menu.addItem(withTitle: library.isPaused ? tr("继续记录", "Resume recording") : tr("暂停记录", "Pause recording"),
                      action: #selector(togglePaused), keyEquivalent: "")
         menu.addItem(.separator())
+        menu.addItem(withTitle: tr("检测更新…", "Check for Updates…"), action: #selector(checkUpdates), keyEquivalent: "")
         menu.addItem(withTitle: tr("设置…", "Settings…"), action: #selector(showSettings), keyEquivalent: ",")
         menu.addItem(withTitle: tr("退出 modaPaste", "Quit modaPaste"), action: #selector(quit), keyEquivalent: "q")
         for item in menu.items { item.target = self }
@@ -114,6 +116,11 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         settings?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func checkUpdates() {
+        showSettings()
+        UpdateCenter.shared.check()
     }
 
     func closeSettings() {
