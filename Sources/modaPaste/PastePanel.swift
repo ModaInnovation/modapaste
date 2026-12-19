@@ -2,6 +2,7 @@ import AppKit
 import ImageIO
 import ModaAppCore
 import ModaDesign
+import ModaHotKey
 import SwiftUI
 
 private extension PasteFilter {
@@ -19,6 +20,7 @@ private extension PasteFilter {
 struct PastePanelView: View {
     @ObservedObject var controller: PasteController
     @ObservedObject var library: ClipboardLibrary
+    @ObservedObject var hotKeys: HotKeyCenter<PasteHotKeyAction>
     @FocusState private var searching: Bool
     @ViewState private var selection: UUID?
 
@@ -174,8 +176,13 @@ struct PastePanelView: View {
             } else {
                 Image(nsImage: PasteAssets.appIcon).resizable().frame(width: 74, height: 74).accessibilityHidden(true)
                 Text(tr("还没有剪贴板记录", "No clipboard history yet")).font(.headline)
-                Text(tr("复制文本、链接或图片后，按 ⌥⌘V 在这里查看。",
-                        "Copy text, a link or an image, then press ⌥⌘V to see it here."))
+                if let combo = hotKeys.bindings[.togglePanel] {
+                    Text(tr("复制文本、链接或图片后，按 \(combo.display) 在这里查看。",
+                            "Copy text, a link or an image, then press \(combo.display) to see it here."))
+                } else {
+                    Text(tr("复制文本、链接或图片后，点击菜单栏图标在这里查看。",
+                            "Copy text, a link or an image, then click the menu bar icon to see it here."))
+                }
             }
         }
         .imageScale(.large).font(.system(size: 13)).foregroundStyle(ModaTheme.quiet)

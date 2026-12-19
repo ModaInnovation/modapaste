@@ -2,6 +2,8 @@ import AppKit
 import Carbon.HIToolbox
 import ModaAppCore
 import ModaDesign
+import ModaHotKey
+import ModaPermissions
 import ModaUpdate
 import SwiftUI
 
@@ -14,17 +16,38 @@ final class PastePanel: NSPanel {
 @MainActor
 final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     let library = ClipboardLibrary()
-    let shortcuts = ShortcutMonitor()
+    let hotKeys: HotKeyCenter<PasteHotKeyAction>
     let loginItem = LoginItemController()
     @Published var query = ""
     @Published var filter: PasteFilter = .all
     @Published var settingsPage: SettingsPage = .clipboard
-    @Published private(set) var pasteAccess = CGPreflightPostEventAccess()
+    @Published private(set) var pasteAccess: Bool
 
+    var pasteAccessStatus: ModaPermissionStatus {
+        ModaPermissionStatus(granted: pasteAccess)
+    }
+
+    private let postEventPreflight: () -> Bool
+    private let postEventRequest: () -> Bool
+    private let openSettingsURL: (URL) -> Bool
     private var status: NSStatusItem?
     private var panel: PastePanel?
     private var settings: ModaSettingsWindow?
     private var targetApp: NSRunningApplication?
+
+    init(
+        hotKeys: HotKeyCenter<PasteHotKeyAction>? = nil,
+        postEventPreflight: @escaping () -> Bool = PostEventAccess.preflight,
+        postEventRequest: @escaping () -> Bool = PostEventAccess.request,
+        openSettingsURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    ) {
+        self.hotKeys = hotKeys ?? PasteHotKeyAction.makeCenter()
+        self.postEventPreflight = postEventPreflight
+        self.postEventRequest = postEventRequest
+        self.openSettingsURL = openSettingsURL
+        self.pasteAccess = postEventPreflight()
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let launch = AppLaunch.current()
@@ -34,8 +57,13 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         makeStatusItem()
         library.start()
         UpdateCenter.shared.start()
-        shortcuts.perform = { [weak self] in self?.togglePanel() }
-        shortcuts.start()
+        hotKeys.perform = { [weak self] action in
+            switch action {
+            case .togglePanel:
+                self?.togglePanel()
+            }
+        }
+        hotKeys.start()
 
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(refreshSystemLocale),
@@ -51,7 +79,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         library.stop()
-        shortcuts.stop()
+        hotKeys.stop()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -142,6 +170,9 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
                 onDidBecomeKey: { [weak self] in
                     self?.refreshPasteAccess()
                     self?.loginItem.refresh()
+                },
+                onWillClose: { [weak self] in
+                    self?.hotKeys.cancelRecording()
                 }
             ) {
                 SettingsView(controller: self).appLocale()
@@ -163,8 +194,9 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         library.copy(item)
         closePanel()
         guard let targetApp else { return }
+        refreshPasteAccess()
         guard pasteAccess else {
-            requestPasteAccess()
+            _ = requestPasteAccess()
             return
         }
         targetApp.activate(options: [])
@@ -174,18 +206,24 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func refreshPasteAccess() {
-        pasteAccess = CGPreflightPostEventAccess()
+        pasteAccess = postEventPreflight()
     }
 
-    func requestPasteAccess() {
-        CGRequestPostEventAccess()
-        refreshPasteAccess()
+    @discardableResult
+    func requestPasteAccess() -> Bool {
+        let granted = PostEventAccess.requestOrOpenSettings(
+            preflight: postEventPreflight,
+            request: postEventRequest,
+            opener: openSettingsURL
+        )
+        pasteAccess = granted
+        return granted
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func makePanel() -> PastePanel? {
-        let host = NSHostingView(rootView: PastePanelView(controller: self, library: library).appLocale())
+        let host = NSHostingView(rootView: PastePanelView(controller: self, library: library, hotKeys: hotKeys).appLocale())
         host.sizingOptions = []
         let panel = PastePanel(contentRect: CGRect(origin: .zero, size: PastePanel.preferredSize),
                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)

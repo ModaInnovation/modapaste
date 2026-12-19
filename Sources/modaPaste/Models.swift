@@ -1,6 +1,49 @@
 import AppKit
+import Carbon.HIToolbox
 import Foundation
 import ModaAppCore
+import ModaHotKey
+
+enum PasteHotKeyAction: String, CaseIterable, HotKeyAction {
+    case togglePanel
+
+    static let defaultTogglePanelCombo = KeyCombo(
+        code: UInt32(kVK_ANSI_V),
+        modifiers: UInt32(optionKey | cmdKey),
+        name: "V"
+    )
+
+    static let storageKey = "modaPaste.shortcuts"
+    static let signature: OSType = 0x4D50_5354
+
+    var title: String {
+        switch self {
+        case .togglePanel:
+            tr("打开剪贴板历史", "Open clipboard history")
+        }
+    }
+
+    var defaultCombo: KeyCombo? {
+        switch self {
+        case .togglePanel:
+            Self.defaultTogglePanelCombo
+        }
+    }
+
+    @MainActor
+    static func makeCenter(
+        defaults: UserDefaults = .standard,
+        backend: (any HotKeyRegistrationBackend)? = nil
+    ) -> HotKeyCenter<PasteHotKeyAction> {
+        HotKeyCenter(
+            defaults: defaults,
+            storageKey: storageKey,
+            signature: signature,
+            locale: .shared,
+            backend: backend
+        )
+    }
+}
 
 enum ClipboardKind: String, CaseIterable, Codable, Hashable, Identifiable {
     case text

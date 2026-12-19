@@ -1,9 +1,10 @@
 import ModaAppCore
 import ModaDesign
+import ModaPermissions
 import Testing
 @testable import modaPaste
 
-@Suite("modaPaste")
+@Suite("modaPaste", .serialized)
 struct ModelsTests {
     @Test("Links are detected and searchable")
     func linksAreDetectedFromText() {
@@ -34,11 +35,17 @@ struct ModelsTests {
         #expect(SettingsPage.clipboard.title == "剪贴板")
         #expect(SettingsPage.general.title == "通用")
         #expect(SettingsPage.updates.title == "更新")
+        #expect(PasteHotKeyAction.togglePanel.title == "打开剪贴板历史")
+        #expect(PostEventAccess.guidance(appName: "modaPaste", pane: .accessibility).contains("辅助功能"))
+        #expect(PostEventAccess.guidance(appName: "modaPaste", pane: .protection).contains("系统与 App 保护覆盖"))
 
         ModaLocale.shared.preference = .english
         #expect(SettingsPage.clipboard.title == "Clipboard")
         #expect(SettingsPage.general.title == "General")
         #expect(SettingsPage.updates.title == "Updates")
+        #expect(PasteHotKeyAction.togglePanel.title == "Open clipboard history")
+        #expect(PostEventAccess.guidance(appName: "modaPaste", pane: .accessibility).contains("Accessibility"))
+        #expect(PostEventAccess.guidance(appName: "modaPaste", pane: .protection).contains("System & App Protection Overrides"))
 
         #expect(ModaTheme.registerBrandFont())
     }
