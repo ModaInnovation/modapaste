@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-infra_ref="${MODA_INFRA_REF:-fe87d687965a4173d171efb27dd6426077d7e8dd}"
+infra_ref="${MODA_INFRA_REF:-31deafef323ca59a3fe7a2a2fd3a37ceb20000a9}"
 infra_repo="${MODA_INFRA_REPO:-https://github.com/ModaInnovation/.github.git}"
 cache_key=$(printf '%s' "$infra_ref" | tr -c 'A-Za-z0-9._-' '_')
 cache_dir="$PWD/.build/moda-infra-${cache_key}"

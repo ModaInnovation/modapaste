@@ -13,27 +13,27 @@ permissions:
   contents: read
   actions: read
 
-# PR 灰度验证阶段锁定 ModaInnovation/.github PR #2 提交 SHA；合入 main 后切回 main 合并提交 SHA。
+# 锁定至 ModaInnovation/.github main 合并提交 SHA，确保工作流与共享脚本版本一致。
 jobs:
   ci:
     if: github.ref_type != 'tag' && github.event_name != 'release'
-    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@fe87d687965a4173d171efb27dd6426077d7e8dd
+    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     with:
       build_mode: swiftpm
-      infra_ref: fe87d687965a4173d171efb27dd6426077d7e8dd
+      infra_ref: 31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'ModaInnovation/modapaste' && vars.MODAPASTE_LOCAL_SIGNING != 'true'
     permissions:
       contents: write
       actions: read
-    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@fe87d687965a4173d171efb27dd6426077d7e8dd
+    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     with:
       build_mode: swiftpm
       keychain_base64_secret: MODAPASTE_KEYCHAIN_BASE64
       keychain_password_secret: MODAPASTE_KEYCHAIN_PASSWORD
       signing_cert_sha256_secret: MODAPASTE_SIGNING_CERT_SHA256
-      infra_ref: fe87d687965a4173d171efb27dd6426077d7e8dd
+      infra_ref: 31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     secrets: inherit
 
   verify-downloads:
@@ -42,7 +42,7 @@ jobs:
     if: ${{ !cancelled() && (needs.release.result == 'success' || github.event_name == 'release') }}
     permissions:
       contents: read
-    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@fe87d687965a4173d171efb27dd6426077d7e8dd
+    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     with:
       extra_download_urls: 'https://modainnovation.com/modapaste/download'
-      infra_ref: fe87d687965a4173d171efb27dd6426077d7e8dd
+      infra_ref: 31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
