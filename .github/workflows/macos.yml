@@ -17,23 +17,23 @@ permissions:
 jobs:
   ci:
     if: github.ref_type != 'tag' && github.event_name != 'release'
-    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@ba15abdaaaf92920cf18a5378ed4285e8c4420cc
+    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     with:
-      extra_resources: 'Outfit.ttf Outfit-OFL.txt'
-      infra_ref: ba15abdaaaf92920cf18a5378ed4285e8c4420cc
+      build_mode: swiftpm
+      infra_ref: 31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'ModaInnovation/modapaste' && vars.MODAPASTE_LOCAL_SIGNING != 'true'
     permissions:
       contents: write
       actions: read
-    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@ba15abdaaaf92920cf18a5378ed4285e8c4420cc
+    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     with:
-      extra_resources: 'Outfit.ttf Outfit-OFL.txt'
+      build_mode: swiftpm
       keychain_base64_secret: MODAPASTE_KEYCHAIN_BASE64
       keychain_password_secret: MODAPASTE_KEYCHAIN_PASSWORD
       signing_cert_sha256_secret: MODAPASTE_SIGNING_CERT_SHA256
-      infra_ref: ba15abdaaaf92920cf18a5378ed4285e8c4420cc
+      infra_ref: 31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     secrets: inherit
 
   verify-downloads:
@@ -42,7 +42,7 @@ jobs:
     if: ${{ !cancelled() && (needs.release.result == 'success' || github.event_name == 'release') }}
     permissions:
       contents: read
-    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@ba15abdaaaf92920cf18a5378ed4285e8c4420cc
+    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     with:
       extra_download_urls: 'https://modainnovation.com/modapaste/download'
-      infra_ref: ba15abdaaaf92920cf18a5378ed4285e8c4420cc
+      infra_ref: 31deafef323ca59a3fe7a2a2fd3a37ceb20000a9

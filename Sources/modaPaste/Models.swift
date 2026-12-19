@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ModaAppCore
 
 enum ClipboardKind: String, CaseIterable, Codable, Hashable, Identifiable {
     case text

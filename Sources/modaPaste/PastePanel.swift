@@ -1,5 +1,7 @@
 import AppKit
 import ImageIO
+import ModaAppCore
+import ModaDesign
 import SwiftUI
 
 private extension PasteFilter {
@@ -68,10 +70,9 @@ struct PastePanelView: View {
             Divider()
             footer(count: results.count)
         }
-        .background(Theme.canvas).foregroundStyle(Theme.ink).tint(Theme.tint)
+        .background(ModaTheme.canvas).foregroundStyle(ModaTheme.ink).tint(ModaTheme.accent)
         .clipShape(RoundedRectangle(cornerRadius: 19))
-        .overlay(RoundedRectangle(cornerRadius: 19).strokeBorder(Theme.line, lineWidth: 1))
-        .environment(\.locale, Locale(identifier: AppLocale.shared.language.rawValue))
+        .overlay(RoundedRectangle(cornerRadius: 19).strokeBorder(ModaTheme.line, lineWidth: 1))
         .preferredColorScheme(.light)
         .onAppear { searching = true }
         .onKeyPress(keys: [.upArrow, .downArrow]) { key in
@@ -94,19 +95,19 @@ struct PastePanelView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Brand()
+            PasteBrand()
             Spacer()
             let pauseAction = library.isPaused ? tr("继续记录", "Resume recording") : tr("暂停记录", "Pause recording")
             Button { library.isPaused.toggle() } label: {
                 HStack(spacing: 6) {
-                    Circle().fill(library.isPaused ? Theme.warning : Theme.success).frame(width: 7, height: 7)
+                    Circle().fill(library.isPaused ? ModaTheme.warning : ModaTheme.success).frame(width: 7, height: 7)
                     Text(library.isPaused ? tr("已暂停", "Paused") : tr("记录中", "Recording"))
                     Image(systemName: library.isPaused ? "play.fill" : "pause.fill").font(.system(size: 10))
                 }
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(library.isPaused ? Theme.warning : Theme.quiet)
+                .foregroundStyle(library.isPaused ? ModaTheme.warning : ModaTheme.quiet)
                 .padding(.horizontal, 10).frame(height: 26)
-                .background(library.isPaused ? Theme.warning.opacity(0.09) : Theme.well, in: Capsule())
+                .background(library.isPaused ? ModaTheme.warning.opacity(0.09) : ModaTheme.well, in: Capsule())
             }
             .buttonStyle(.plain).help(pauseAction).accessibilityLabel(pauseAction)
             IconAction(title: tr("设置", "Settings"), symbol: "gearshape", action: controller.showSettings)
@@ -117,7 +118,7 @@ struct PastePanelView: View {
 
     private var search: some View {
         HStack(spacing: 9) {
-            Image(systemName: "magnifyingglass").foregroundStyle(searching ? Theme.tint : Theme.quiet)
+            Image(systemName: "magnifyingglass").foregroundStyle(searching ? ModaTheme.accent : ModaTheme.quiet)
             TextField(tr("搜索内容或来源应用", "Search by content or app"), text: $controller.query)
                 .textFieldStyle(.plain).focused($searching)
                 .onSubmit {
@@ -134,7 +135,7 @@ struct PastePanelView: View {
         .font(.system(size: 15))
         .padding(.horizontal, 12).frame(height: 40)
         .background(.white, in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(searching ? Theme.tint.opacity(0.48) : Theme.line))
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(searching ? ModaTheme.accent.opacity(0.48) : ModaTheme.line))
         .padding(.horizontal, 15)
     }
 
@@ -147,7 +148,7 @@ struct PastePanelView: View {
                 }
             }
         }
-        .padding(3).background(Theme.well, in: Capsule())
+        .padding(3).background(ModaTheme.well, in: Capsule())
         .padding(.horizontal, 15).padding(.vertical, 12)
     }
 
@@ -171,13 +172,13 @@ struct PastePanelView: View {
                 Text(tr("记录已暂停", "Recording paused")).font(.headline)
                 Button(tr("继续记录", "Resume recording")) { library.isPaused = false }.buttonStyle(ActionStyle())
             } else {
-                Image(nsImage: Theme.appIcon).resizable().frame(width: 74, height: 74).accessibilityHidden(true)
+                Image(nsImage: PasteAssets.appIcon).resizable().frame(width: 74, height: 74).accessibilityHidden(true)
                 Text(tr("还没有剪贴板记录", "No clipboard history yet")).font(.headline)
                 Text(tr("复制文本、链接或图片后，按 ⌥⌘V 在这里查看。",
                         "Copy text, a link or an image, then press ⌥⌘V to see it here."))
             }
         }
-        .imageScale(.large).font(.system(size: 13)).foregroundStyle(Theme.quiet)
+        .imageScale(.large).font(.system(size: 13)).foregroundStyle(ModaTheme.quiet)
         .multilineTextAlignment(.center).padding(24)
     }
 
@@ -195,7 +196,7 @@ struct PastePanelView: View {
                 Text(tr("粘贴", "Paste"))
             }
         }
-        .font(.system(size: 12)).foregroundStyle(Theme.quiet)
+        .font(.system(size: 12)).foregroundStyle(ModaTheme.quiet)
         .padding(.horizontal, 17).frame(height: 39)
     }
 }
@@ -222,7 +223,7 @@ private struct PasteRow: View {
                                 .lineLimit(2).multilineTextAlignment(.leading)
                             if let preview {
                                 Text(verbatim: preview.dimensions)
-                                    .font(.system(size: 12)).foregroundStyle(Theme.quiet)
+                                    .font(.system(size: 12)).foregroundStyle(ModaTheme.quiet)
                             }
                         }
                         HStack(spacing: 5) {
@@ -232,7 +233,7 @@ private struct PasteRow: View {
                             }
                             Text(item.createdAt, format: .relative(presentation: .named, unitsStyle: .abbreviated))
                         }
-                        .lineLimit(1).font(.system(size: 12)).foregroundStyle(Theme.quiet)
+                        .lineLimit(1).font(.system(size: 12)).foregroundStyle(ModaTheme.quiet)
                     }
                     Spacer(minLength: 0)
                 }
@@ -246,9 +247,9 @@ private struct PasteRow: View {
             }
             .padding(.trailing, 8)
         }
-        .background(selected ? Theme.tint.opacity(0.09) : hovered ? Theme.well : Color.clear,
+        .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.well : Color.clear,
                     in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(selected ? Theme.tint.opacity(0.19) : .clear))
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(selected ? ModaTheme.selectedBorder : .clear))
         .onHover { hovered = $0 }
         .task(id: item.id) {
             guard preview == nil, item.kind == .image, let data = item.imageData else { return }
@@ -269,17 +270,17 @@ private struct PasteRow: View {
                 if let preview {
                     Image(decorative: preview.image, scale: 2).resizable().scaledToFit()
                 } else {
-                    Image(systemName: item.kind.symbol).foregroundStyle(Theme.quiet)
+                    Image(systemName: item.kind.symbol).foregroundStyle(ModaTheme.quiet)
                 }
             }
             .frame(width: 82, height: 54)
-            .background(Theme.well).clipShape(RoundedRectangle(cornerRadius: 8))
+            .background(ModaTheme.well).clipShape(RoundedRectangle(cornerRadius: 8))
         } else {
             Image(systemName: item.kind.symbol)
                 .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(item.kind == .link || selected ? Theme.tint : Theme.quiet)
+                .foregroundStyle(item.kind == .link || selected ? ModaTheme.accent : ModaTheme.quiet)
                 .frame(width: 36, height: 36)
-                .background(item.kind == .link || selected ? Theme.tint.opacity(0.09) : Theme.well,
+                .background(item.kind == .link || selected ? ModaTheme.selectedFill : ModaTheme.well,
                             in: RoundedRectangle(cornerRadius: 10))
         }
     }
