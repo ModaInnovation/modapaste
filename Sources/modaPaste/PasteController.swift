@@ -4,6 +4,7 @@ import ServiceManagement
 import SwiftUI
 
 final class PastePanel: NSPanel {
+    static let preferredSize = CGSize(width: 456, height: 594)
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }
@@ -14,6 +15,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
     let shortcuts = ShortcutMonitor()
     @Published var query = ""
     @Published var filter: PasteFilter = .all
+    @Published var settingsPage: SettingsPage = .clipboard
     @Published private(set) var login = SMAppService.mainApp.status
     @Published private(set) var pasteAccess = CGPreflightPostEventAccess()
 
@@ -21,7 +23,6 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
     private var panel: PastePanel?
     private var settings: SettingsWindow?
     private var targetApp: NSRunningApplication?
-    private var statusMenu: NSMenu?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -46,39 +47,43 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
     }
 
     @objc private func refreshLanguage() {
-        if AppLocale.shared.refresh() { rebuildStatusMenu() }
+        _ = AppLocale.shared.refresh()
         settings?.title = tr("modaPaste 设置", "modaPaste Settings")
     }
 
     private func makeStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let image = NSImage(systemSymbolName: "square.on.square", accessibilityDescription: "modaPaste")
-        image?.isTemplate = true
-        item.button?.image = image
+        item.button?.image = Theme.menuBarIcon
         item.button?.target = self
         item.button?.action = #selector(statusClicked(_:))
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         item.button?.toolTip = "modaPaste"
         status = item
-        rebuildStatusMenu()
     }
 
-    private func rebuildStatusMenu() {
+    private func makeStatusMenu() -> NSMenu {
         let menu = NSMenu()
-        menu.addItem(withTitle: tr("打开剪贴板", "Open clipboard"), action: #selector(showPanel), keyEquivalent: "")
-        menu.addItem(withTitle: library.isPaused ? tr("继续记录", "Resume recording") : tr("暂停记录", "Pause recording"),
-                     action: #selector(togglePaused), keyEquivalent: "")
+        func add(_ title: String, _ symbol: String, _ action: Selector, key: String = "") {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            item.target = self
+        }
+        add(tr("打开剪贴板", "Open clipboard"), "clipboard", #selector(showPanel))
+        add(library.isPaused ? tr("继续记录", "Resume recording") : tr("暂停记录", "Pause recording"),
+            library.isPaused ? "play.circle" : "pause.circle", #selector(togglePaused))
         menu.addItem(.separator())
-        menu.addItem(withTitle: tr("检测更新…", "Check for Updates…"), action: #selector(checkUpdates), keyEquivalent: "")
-        menu.addItem(withTitle: tr("设置…", "Settings…"), action: #selector(showSettings), keyEquivalent: ",")
-        menu.addItem(withTitle: tr("退出 modaPaste", "Quit modaPaste"), action: #selector(quit), keyEquivalent: "q")
-        for item in menu.items { item.target = self }
-        statusMenu = menu
+        add(tr("设置…", "Settings…"), "gearshape", #selector(showSettings), key: ",")
+        let update = UpdateCenter.shared.availableVersion.map { tr("更新至 \($0)…", "Update to \($0)…") }
+        add(update ?? tr("检测更新…", "Check for Updates…"), "arrow.triangle.2.circlepath", #selector(checkUpdates))
+        menu.addItem(.separator())
+        add(tr("退出 modaPaste", "Quit modaPaste"), "power", #selector(quit), key: "q")
+        return menu
     }
 
     @objc private func statusClicked(_ sender: NSStatusBarButton) {
         if NSApp.currentEvent?.type == .rightMouseUp {
-            guard let menu = statusMenu else { return }
+            closePanel()
+            let menu = makeStatusMenu()
             let point = CGPoint(x: sender.bounds.midX, y: sender.bounds.minY - 4)
             menu.popUp(positioning: nil, at: point, in: sender)
         } else {
@@ -106,8 +111,11 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
         panel?.orderOut(nil)
     }
 
-    @objc func showSettings() {
+    @objc func showSettings() { openSettings(.clipboard) }
+
+    private func openSettings(_ page: SettingsPage) {
         closePanel()
+        settingsPage = page
         refreshPasteAccess()
         if settings == nil {
             settings = SettingsWindow(controller: self)
@@ -119,18 +127,12 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
     }
 
     @objc private func checkUpdates() {
-        showSettings()
+        openSettings(.updates)
         UpdateCenter.shared.check()
-    }
-
-    func closeSettings() {
-        settings?.close()
-        NSApp.setActivationPolicy(.accessory)
     }
 
     @objc private func togglePaused() {
         library.isPaused.toggle()
-        rebuildStatusMenu()
     }
 
     func paste(_ item: PasteItem) {
@@ -170,9 +172,11 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
 
     private func makePanel() -> PastePanel? {
         let host = NSHostingView(rootView: PastePanelView(controller: self, library: library))
-        let panel = PastePanel(contentRect: CGRect(origin: .zero, size: CGSize(width: 430, height: 600)),
+        host.sizingOptions = []
+        let panel = PastePanel(contentRect: CGRect(origin: .zero, size: PastePanel.preferredSize),
                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .floating
+        panel.appearance = NSAppearance(named: .aqua)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -185,7 +189,6 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
     }
 
     private func position(_ panel: NSPanel) {
-        let size = panel.frame.size
         let buttonFrame = status?.button?.window?.convertToScreen(status?.button?.frame ?? .zero)
         var targetScreen = NSScreen.main
         if let buttonFrame {
@@ -198,12 +201,14 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
         }
         guard let screen = targetScreen else { return }
         let visible = screen.visibleFrame
+        let size = CGSize(width: min(PastePanel.preferredSize.width, visible.width - 20),
+                          height: min(PastePanel.preferredSize.height, visible.height - 20))
         let anchorX = buttonFrame?.midX ?? visible.midX
         var x = anchorX - size.width / 2
         x = min(max(x, visible.minX + 10), visible.maxX - size.width - 10)
-        var y = (buttonFrame?.minY ?? visible.maxY) - size.height - 8
-        if y < visible.minY + 10 { y = (buttonFrame?.maxY ?? visible.minY) + 8 }
-        panel.setFrameOrigin(CGPoint(x: x, y: y))
+        let top = min(buttonFrame?.minY ?? visible.maxY, visible.maxY)
+        let y = max(visible.minY + 10, top - size.height - 8)
+        panel.setFrame(CGRect(origin: CGPoint(x: x, y: y), size: size), display: true)
     }
 
     func windowWillClose(_ notification: Notification) {

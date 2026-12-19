@@ -10,7 +10,7 @@ modaPaste is a small, local-first clipboard manager for Apple silicon Macs runni
 ## Features
 
 - Keeps recent text, links and images in a searchable history.
-- Press Return to paste the first matching item into the app you were using.
+- Use ↑ and ↓ to select an item, then press Return to paste it into the app you were using. The first match is selected by default.
 - Pin items that should stay at the top.
 - Pause recording before copying sensitive content.
 - Choose how much history to keep and whether to save it between launches.
@@ -26,9 +26,11 @@ modaPaste uses Swift, AppKit, SwiftUI and Sparkle 2.11.0. Use an Apple silicon M
 
 The first build creates a local signing identity. Later builds reuse the identity. The signing files go to `~/agent-output/secrets/modaPaste/build` and the app and DMG go to `~/agent-output/apps/modaPaste`. Override these paths with `MODAPASTE_SIGNING_DIR` and `MODAPASTE_OUTPUT_DIR`.
 
-The [macOS workflow](.github/workflows/macos.yml) runs tests and compilation in parallel on branch pushes and pull requests. It validates temporary app signing, DMG creation, Sparkle signatures, first-release setup, version upgrades and download integrity. Push an increasing `vMAJOR.MINOR.PATCH` tag after the corresponding `main` commit passes CI to create a GitHub Release.
+The [macOS workflow](.github/workflows/macos.yml) tests and builds branch pushes and pull requests in parallel. It checks signing, packaging and version increments. Once the commit passes CI on `main`, push an increasing `vMAJOR.MINOR.PATCH` tag.
 
-The `macos-release` environment uses `MODAPASTE_KEYCHAIN_BASE64`, `MODAPASTE_KEYCHAIN_PASSWORD`, `MODAPASTE_SIGNING_CERT_SHA256` and `SPARKLE_PRIVATE_KEY`.
+With the repository variable `MODAPASTE_LOCAL_SIGNING=true`, sign and publish from the same commit locally. Set `GITHUB_REF_NAME` to the tag and `MODAPASTE_OUTPUT_DIR` to the output directory. Run `Scripts/release-version.sh` with the tag and the previous `appcast.xml` path (use `--first` for the first release), followed by `build.sh`, `Scripts/appcast.sh` and `Scripts/publish.sh`, all with Bash. The workflow verifies the public downloads after publication.
+
+For GitHub-hosted signing, remove that variable and configure `MODAPASTE_KEYCHAIN_BASE64`, `MODAPASTE_KEYCHAIN_PASSWORD`, `MODAPASTE_SIGNING_CERT_SHA256` and `SPARKLE_PRIVATE_KEY` in the `macos-release` environment. Pushing the tag then triggers automatic publication.
 
 The app requires an Apple silicon Mac and macOS 15 or later. Pasting into another app uses macOS accessibility input events.
 

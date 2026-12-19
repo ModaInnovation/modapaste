@@ -6,6 +6,7 @@
     <key>CFBundleName</key><string>modaPaste</string>
     <key>CFBundleDisplayName</key><string>modaPaste</string>
     <key>CFBundleExecutable</key><string>modaPaste</string>
+    <key>CFBundleIconFile</key><string>modaPaste.icns</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>

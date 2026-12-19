@@ -17,7 +17,8 @@ sparkle=$(bash Scripts/sparkle.sh)
 trap 'rm -rf "$work" "$sparkle"' EXIT
 
 app="$work/disk/modaPaste.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
+icons="$work/modaPaste.iconset"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks" "$icons"
 executable="$app/Contents/MacOS/modaPaste"
 if [[ -n "${MODAPASTE_PREBUILT:-}" ]]; then
     [[ $(lipo -archs "$MODAPASTE_PREBUILT") == arm64 ]]
@@ -25,7 +26,13 @@ if [[ -n "${MODAPASTE_PREBUILT:-}" ]]; then
 else
     bash Scripts/compile.sh "$sparkle" "$executable"
 fi
+for size in 16 32 128 256 512; do
+    sips -s format png -z "$size" "$size" Resources/modaPaste.png --out "$icons/icon_${size}x${size}.png" >/dev/null
+    sips -s format png -z "$((size * 2))" "$((size * 2))" Resources/modaPaste.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$icons" -o "$app/Contents/Resources/modaPaste.icns"
 cp -X Resources/Info.plist "$app/Contents/Info.plist"
+cp -X Resources/Outfit.ttf Resources/Outfit-OFL.txt "$app/Contents/Resources/"
 ditto --noextattr --norsrc --arch arm64 "$sparkle/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
 cp -X "$sparkle/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
 codesign --verify --strict --deep "$app/Contents/Frameworks/Sparkle.framework"

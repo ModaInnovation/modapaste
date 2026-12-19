@@ -156,51 +156,38 @@ final class UpdateCenter: NSObject, ObservableObject, SPUUpdaterDelegate, SPUUse
 }
 
 struct UpdatePreferences: View {
-    @ObservedObject private var center = UpdateCenter.shared
+    @ObservedObject var center = UpdateCenter.shared
     @Environment(\.locale) private var locale
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        BrandName(size: 16)
-                        Text(center.version).foregroundStyle(.secondary).monospacedDigit()
-                    }
-                    status
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.quiet)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer()
-                controls
-            }
-
+        VStack(spacing: 0) {
+            VStack(spacing: 8) {
+                Image(nsImage: Theme.appIcon).resizable().frame(width: 92, height: 92)
+                    .shadow(color: Theme.ink.opacity(0.08), radius: 6, y: 3).accessibilityHidden(true)
+                BrandName(size: 26)
+                Text(tr("版本 ", "Version ") + center.version).font(.system(size: 12)).monospacedDigit().foregroundStyle(Theme.quiet)
+            }.padding(.vertical, 15)
+            status.font(.system(size: 13)).foregroundStyle(Theme.quiet)
+                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             if let progress = center.progress {
-                ProgressView(value: progress).progressViewStyle(.linear)
+                ProgressView(value: progress).progressViewStyle(.linear).frame(width: 218).padding(.top, 12)
             }
-
+            HStack(spacing: 12) { controls }.frame(minHeight: 34).padding(.top, 14).padding(.bottom, 24)
             Divider()
-
-            HStack {
-                Label(tr("每天自动检测更新", "Check for updates daily"), systemImage: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 12))
-                Spacer()
-                Toggle("", isOn: Binding(get: { center.automatic }, set: center.setAutomatic))
+            SettingRow(tr("每天自动检测更新", "Check for updates daily"), "arrow.triangle.2.circlepath") {
+                Toggle(tr("每天自动检测更新", "Check for updates daily"), isOn: Binding(get: { center.automatic }, set: center.setAutomatic))
                     .labelsHidden()
             }
-
-            HStack(spacing: 16) {
+            Divider()
+            HStack(spacing: 26) {
                 Link(destination: URL(string: "https://github.com/ModaInnovation/modapaste/releases")!) {
-                    Text(tr("版本记录", "Version history"))
+                    HStack(spacing: 4) { Text(tr("版本记录", "Version history")); Image(systemName: "arrow.up.right").font(.caption) }
                 }
                 Link(destination: URL(string: "https://github.com/ModaInnovation/modapaste")!) {
-                    Text(tr("GitHub 仓库", "GitHub repository"))
+                    HStack(spacing: 4) { Text(tr("GitHub 仓库", "GitHub repository")); Image(systemName: "arrow.up.right").font(.caption) }
                 }
-            }
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(Theme.quiet)
-        }
+            }.font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.quiet).padding(.top, 17)
+        }.padding(.horizontal, 9)
         .onAppear { center.start() }
     }
 
@@ -213,13 +200,13 @@ struct UpdatePreferences: View {
             }
         case .checking: Text(tr("正在检测更新…", "Checking for updates…"))
         case .current: Label(tr("已是最新版本", "Up to date"), systemImage: "checkmark.circle.fill").foregroundStyle(Theme.success)
-        case .available(let version): Text(tr("发现新版本 ", "New version ") + version).foregroundStyle(Theme.accent)
+        case .available(let version): Text(tr("发现新版本 ", "New version ") + version).foregroundStyle(Theme.tint)
         case .downloading: Text(tr("正在下载更新…", "Downloading update…"))
         case .extracting: Text(tr("正在准备安装…", "Preparing update…"))
         case .ready: Text(tr("更新已就绪", "Ready to install"))
         case .installing: Text(tr("正在安装更新…", "Installing update…"))
         case .installed: Text(tr("更新已安装", "Update installed"))
-        case .failed(let message): Text(message).foregroundStyle(Theme.accent)
+        case .failed(let message): Text(message).foregroundStyle(Theme.warning)
         }
     }
 
@@ -227,23 +214,17 @@ struct UpdatePreferences: View {
         switch center.phase {
         case .checking, .downloading:
             if center.progress == nil { ProgressView().controlSize(.small) }
-            Button(tr("取消", "Cancel"), action: center.cancel).buttonStyle(.bordered)
+            Button(tr("取消", "Cancel"), action: center.cancel).buttonStyle(ActionStyle())
         case .available, .ready:
-            HStack(spacing: 6) {
-                Button(tr("稍后", "Later"), action: center.cancel).buttonStyle(.bordered)
-                Button(tr("安装并重启", "Install and relaunch"), action: center.install)
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.accent)
-            }
+            Button(tr("稍后", "Later"), action: center.cancel).buttonStyle(ActionStyle())
+            Button(tr("安装并重启", "Install and relaunch"), action: center.install).buttonStyle(ActionStyle(prominent: true))
         case .extracting, .installing:
-            ProgressView().controlSize(.small)
+            if center.progress == nil { ProgressView().controlSize(.small) }
         case .failed:
-            Button(tr("重试", "Retry"), action: center.check).buttonStyle(.bordered)
+            Button(tr("重试", "Retry"), action: center.check).buttonStyle(ActionStyle())
         case .idle, .current, .installed:
             Button(tr("检测更新", "Check for updates"), action: center.check)
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.accent)
-                .disabled(!center.canCheck)
+                .buttonStyle(ActionStyle(prominent: true)).disabled(!center.canCheck)
         }
     }
 }

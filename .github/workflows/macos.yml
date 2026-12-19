@@ -6,6 +6,8 @@ on:
     tags: ['v*.*.*']
   pull_request:
   workflow_dispatch:
+  release:
+    types: [released]
 
 permissions:
   contents: read
@@ -17,7 +19,7 @@ env:
 
 jobs:
   ci:
-    if: github.ref_type != 'tag'
+    if: github.ref_type != 'tag' && github.event_name != 'release'
     runs-on: macos-15
     concurrency:
       group: ci-${{ github.event_name }}-${{ github.ref }}
@@ -49,7 +51,7 @@ jobs:
           overwrite: true
 
   release:
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'ModaInnovation/modapaste'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'ModaInnovation/modapaste' && vars.MODAPASTE_LOCAL_SIGNING != 'true'
     runs-on: macos-15
     timeout-minutes: 20
     environment: macos-release
@@ -123,6 +125,8 @@ jobs:
 
   verify-downloads:
     needs: release
+    # 本机签名由发布事件触发校验，工作流内发布则在发布任务成功后直接校验。
+    if: ${{ !cancelled() && (needs.release.result == 'success' || github.event_name == 'release') }}
     runs-on: macos-15
     timeout-minutes: 10
     permissions:
