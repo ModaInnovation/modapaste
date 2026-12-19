@@ -12,7 +12,7 @@ final class PastePanel: NSPanel {
 }
 
 @MainActor
-final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDelegate {
+final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     let library = ClipboardLibrary()
     let shortcuts = ShortcutMonitor()
     let loginItem = LoginItemController()
@@ -197,7 +197,6 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate, 
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.contentView = host
-        panel.delegate = self
         self.panel = panel
         return panel
     }
