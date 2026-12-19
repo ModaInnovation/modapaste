@@ -1,6 +1,8 @@
 import AppKit
 import ModaAppCore
 import ModaDesign
+import ModaHotKey
+import ModaPermissions
 import ModaUpdate
 import SwiftUI
 
@@ -59,7 +61,11 @@ struct SettingsView: View {
         ) {
             switch controller.settingsPage {
             case .clipboard:
-                ClipboardPreferences(controller: controller, library: controller.library)
+                ClipboardPreferences(
+                    controller: controller,
+                    library: controller.library,
+                    hotKeys: controller.hotKeys
+                )
             case .general:
                 GeneralPreferences(loginItem: controller.loginItem)
             case .updates:
@@ -77,56 +83,56 @@ struct SettingsView: View {
 private struct ClipboardPreferences: View {
     @ObservedObject var controller: PasteController
     @ObservedObject var library: ClipboardLibrary
+    @ObservedObject var hotKeys: HotKeyCenter<PasteHotKeyAction>
     @ViewState private var confirmClear = false
 
     var body: some View {
-        let bannerShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(tr("打开剪贴板历史", "Open clipboard history"))
-                    .font(.system(size: 15, weight: .semibold))
-                Text(tr("输入关键词查找内容，按回车粘贴。", "Type to search, then press Return to paste."))
-                    .font(.system(size: 12))
-                    .foregroundStyle(ModaTheme.quiet)
+        ModaSettingsSection(tr("快捷键", "Shortcut")) {
+            ModaHotKeyRow(
+                action: .togglePanel,
+                symbol: "keyboard",
+                detail: tr("全局呼出剪贴板历史，输入关键词查找，按回车粘贴。",
+                           "Open clipboard history anywhere, type to search, then press Return to paste."),
+                center: hotKeys,
+                allowClear: true,
+                showsInlineError: true
+            )
+            if hotKeys.bindings[.togglePanel] != PasteHotKeyAction.defaultTogglePanelCombo {
+                ModaSettingsDivider()
+                ModaSettingRow(
+                    tr("恢复默认快捷键", "Reset default shortcut"),
+                    "arrow.counterclockwise",
+                    detail: tr("恢复为 \(PasteHotKeyAction.defaultTogglePanelCombo.display)。",
+                               "Restore to \(PasteHotKeyAction.defaultTogglePanelCombo.display).")
+                ) {
+                    Button(tr("恢复默认", "Reset")) {
+                        _ = hotKeys.reset()
+                    }
+                    .buttonStyle(ActionStyle())
+                }
             }
-            Spacer(minLength: 8)
-            HStack(spacing: 6) {
-                KeyCap(text: "⌥")
-                KeyCap(text: "⌘")
-                KeyCap(text: "V")
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("⌥⌘V")
         }
-        .padding(.horizontal, 18)
-        .frame(minHeight: 74)
-        .background(ModaTheme.selectedFill, in: bannerShape)
-        .overlay(bannerShape.strokeBorder(ModaTheme.selectedBorder, lineWidth: 0.75))
 
         ModaSettingsSection(tr("剪贴板行为", "Clipboard Behavior")) {
-            ModaSettingRow(
+            ModaPermissionRow(
                 tr("粘贴到原应用", "Paste into the previous app"),
-                "doc.on.clipboard",
+                symbol: "doc.on.clipboard",
                 detail: controller.pasteAccess
                     ? nil
-                    : tr("允许 modaPaste 将所选内容粘贴回刚才使用的应用。",
-                         "Allow modaPaste to paste into the app you were using.")
-            ) {
-                if controller.pasteAccess {
-                    Label(tr("已允许", "Allowed"), systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(ModaTheme.success)
-                } else {
-                    Button(tr("允许访问…", "Allow access…"), action: controller.requestPasteAccess)
-                        .buttonStyle(ActionStyle(prominent: true))
-                }
-                IconAction(title: tr("重新检测", "Check again"), symbol: "arrow.clockwise", action: controller.refreshPasteAccess)
-            }
+                    : PostEventAccess.guidance(appName: "modaPaste"),
+                status: controller.pasteAccessStatus,
+                actionTitle: tr("前往授权", "Grant Access"),
+                prominentAction: true,
+                onAction: { _ = controller.requestPasteAccess() },
+                onRefresh: controller.refreshPasteAccess
+            )
             ModaSettingsDivider()
             ModaSettingRow(tr("暂停记录", "Pause recording"), "pause.circle") {
                 Toggle(tr("暂停记录", "Pause recording"), isOn: $library.isPaused)
                     .labelsHidden()
             }
         }
+        .onAppear { controller.refreshPasteAccess() }
 
         ModaSettingsSection(tr("历史与存储", "History & Storage")) {
             ModaSettingRow(
