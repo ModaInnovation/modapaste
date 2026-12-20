@@ -86,6 +86,7 @@ private struct ClipboardPreferences: View {
     @ObservedObject var library: ClipboardLibrary
     @ObservedObject var hotKeys: HotKeyCenter<PasteHotKeyAction>
     @ViewState private var confirmClear = false
+    @ViewState private var showProtectedApps = false
 
     var body: some View {
         ModaSettingsSection(tr("快捷键", "Shortcut")) {
@@ -135,6 +136,103 @@ private struct ClipboardPreferences: View {
         }
         .onAppear { controller.refreshPasteAccess() }
 
+        ModaSettingsSection(tr("隐私与忽略应用", "Privacy & Ignored Apps")) {
+            ModaSettingRow(
+                tr("过滤密码管理器与隐藏内容", "Filter password managers and concealed content"),
+                "hand.raised",
+                detail: tr("自动跳过密码管理器及系统标记为隐藏、临时的剪贴板内容。",
+                           "Automatically skip password managers and clipboard items marked concealed or transient.")
+            ) {
+                Toggle(
+                    tr("过滤密码管理器与隐藏内容", "Filter password managers and concealed content"),
+                    isOn: $library.filterSensitiveContent
+                )
+                .labelsHidden()
+            }
+            ModaSettingsDivider()
+            ModaSettingRow(
+                tr("默认保护的隐私应用", "Protected privacy apps"),
+                "lock.shield",
+                detail: tr("默认拦截 \(PrivacyPolicy.defaultProtectedApps.count) 款常见密码管理器与钥匙串应用。",
+                           "\(PrivacyPolicy.defaultProtectedApps.count) password managers and keychain apps are blocked by default.")
+            ) {
+                Button(showProtectedApps ? tr("收起", "Hide") : tr("查看", "View")) {
+                    showProtectedApps.toggle()
+                }
+                .buttonStyle(ActionStyle(size: .small))
+            }
+            if showProtectedApps {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(PrivacyPolicy.defaultProtectedApps) { app in
+                        HStack(spacing: 8) {
+                            Text(verbatim: app.displayName)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(ModaTheme.textPrimary)
+                            Spacer(minLength: 8)
+                            Text(verbatim: app.bundleID)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(ModaTheme.textTertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(ModaTheme.surfaceWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(ModaTheme.separator, lineWidth: 0.5)
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+            }
+            ModaSettingsDivider()
+            ModaSettingRow(
+                tr("自定义忽略应用", "Custom ignored apps"),
+                "nosign",
+                detail: library.ignoredBundleIDs.isEmpty
+                    ? tr("添加后，来自这些应用的复制内容不会被记录。",
+                         "Copies from added apps will not be recorded.")
+                    : nil
+            ) {
+                Button(tr("添加应用…", "Add App…")) {
+                    chooseIgnoredApp()
+                }
+                .buttonStyle(ActionStyle(size: .small))
+            }
+            if !library.ignoredBundleIDs.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(library.ignoredBundleIDs.enumerated()), id: \.element) { index, bundleID in
+                        if index > 0 {
+                            ModaSettingsDivider()
+                        }
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: PrivacyPolicy.displayName(forBundleID: bundleID))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(ModaTheme.textPrimary)
+                                Text(verbatim: bundleID)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(ModaTheme.textTertiary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            IconAction(
+                                title: tr("移除忽略应用", "Remove ignored app"),
+                                symbol: "minus.circle"
+                            ) {
+                                library.removeIgnoredBundleID(bundleID)
+                            }
+                        }
+                        .padding(.leading, ModaSettingsLayout.iconLeadingInset)
+                        .padding(.trailing, 14)
+                        .padding(.vertical, 8)
+                    }
+                }
+                .padding(.bottom, 4)
+            }
+        }
+
         ModaSettingsSection(tr("历史与存储", "History & Storage")) {
             ModaSettingRow(
                 tr("退出后保留历史记录", "Keep history between launches"),
@@ -173,6 +271,22 @@ private struct ClipboardPreferences: View {
             Text(tr("已置顶的记录将会保留。", "Pinned items will be kept."))
         }
     }
+
+    private func chooseIgnoredApp() {
+        let panel = NSOpenPanel()
+        panel.title = tr("选择要忽略的应用", "Choose an app to ignore")
+        panel.prompt = tr("添加", "Add")
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            if let bundleID = Bundle(url: url)?.bundleIdentifier {
+                library.addIgnoredBundleID(bundleID)
+            }
+        }
+    }
 }
 
 private struct GeneralPreferences: View {
@@ -209,6 +323,8 @@ private struct GeneralPreferences: View {
         }
 
         ModaSettingsSection(tr("界面")) {
+            ModaAppearanceRow(symbol: "circle.lefthalf.filled")
+            ModaSettingsDivider()
             ModaSettingRow(tr("语言"), "globe") {
                 Picker(tr("语言"), selection: $appLocale.preference) {
                     Text(tr("跟随系统")).tag(ModaLanguage.system)

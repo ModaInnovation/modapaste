@@ -13,8 +13,13 @@ final class ClipboardLibrary: ObservableObject {
     @Published var persistsHistory: Bool {
         didSet {
             defaults.set(persistsHistory, forKey: Keys.persistsHistory)
-            if persistsHistory { save() }
-            else { defaults.removeObject(forKey: Keys.history) }
+            if persistsHistory {
+                store.replaceAll(with: items)
+            } else {
+                defaults.removeObject(forKey: Keys.history)
+                let removed = store.clearAll()
+                thumbnailCache.evict(paths: removed)
+            }
         }
     }
     @Published var capacity: Int {
@@ -26,36 +31,80 @@ final class ClipboardLibrary: ObservableObject {
             }
             defaults.set(capacity, forKey: Keys.capacity)
             trim()
-            save()
+        }
+    }
+    @Published var filterSensitiveContent: Bool {
+        didSet {
+            defaults.set(filterSensitiveContent, forKey: Keys.filterSensitiveContent)
+        }
+    }
+    @Published var ignoredBundleIDs: [String] {
+        didSet {
+            let normalized = Self.normalizeBundleIDs(ignoredBundleIDs)
+            if normalized != ignoredBundleIDs {
+                ignoredBundleIDs = normalized
+                return
+            }
+            defaults.set(ignoredBundleIDs, forKey: Keys.ignoredBundleIDs)
         }
     }
 
     private enum Keys {
-        static let history = "modaPaste.history"
+        static let history = LegacyHistoryMigrator.legacyHistoryKey
         static let paused = "modaPaste.paused"
         static let persistsHistory = "modaPaste.persistsHistory"
         static let capacity = "modaPaste.capacity"
+        static let filterSensitiveContent = "modaPaste.filterSensitiveContent"
+        static let ignoredBundleIDs = "modaPaste.ignoredBundleIDs"
     }
 
-    private let defaults: UserDefaults
-    private let pasteboard = NSPasteboard.general
-    private var poller: Timer?
-    private var lastChangeCount = NSPasteboard.general.changeCount
+    let store: HistoryStore
+    let ingestWorker: ClipboardIngestWorker
+    let thumbnailCache: ThumbnailCache
 
-    init(defaults: UserDefaults = .standard) {
+    private let defaults: UserDefaults
+    private let pasteboard: NSPasteboard
+    private var poller: Timer?
+    private var lastChangeCount: Int
+
+    init(
+        defaults: UserDefaults = .standard,
+        store: HistoryStore? = nil,
+        pasteboard: NSPasteboard = .general
+    ) {
         self.defaults = defaults
+        self.store = store ?? HistoryStore.defaultStore()
+        self.ingestWorker = ClipboardIngestWorker(store: self.store)
+        self.thumbnailCache = ThumbnailCache()
+        self.pasteboard = pasteboard
+        self.lastChangeCount = pasteboard.changeCount
+
         isPaused = defaults.bool(forKey: Keys.paused)
         persistsHistory = defaults.object(forKey: Keys.persistsHistory) as? Bool ?? true
-        capacity = defaults.object(forKey: Keys.capacity) as? Int ?? 200
-        load()
+        capacity = min(max(defaults.object(forKey: Keys.capacity) as? Int ?? 200, 20), 500)
+        filterSensitiveContent = defaults.object(forKey: Keys.filterSensitiveContent) as? Bool ?? true
+        ignoredBundleIDs = Self.normalizeBundleIDs(defaults.stringArray(forKey: Keys.ignoredBundleIDs) ?? [])
+
+        if persistsHistory {
+            LegacyHistoryMigrator.migrateIfNeeded(from: defaults, into: self.store)
+            items = self.store.loadAll()
+            trim()
+        }
+    }
+
+    var pollerTolerance: TimeInterval? {
+        poller?.tolerance
     }
 
     func start() {
         guard poller == nil else { return }
         lastChangeCount = pasteboard.changeCount
-        poller = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.captureIfNeeded() }
         }
+        timer.tolerance = 0.15
+        RunLoop.main.add(timer, forMode: .common)
+        poller = timer
     }
 
     func stop() {
@@ -64,7 +113,11 @@ final class ClipboardLibrary: ObservableObject {
     }
 
     func filtered(query: String, filter: PasteFilter) -> [PasteItem] {
-        items.filter { item in
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if persistsHistory {
+            return store.search(query: trimmed, filter: filter)
+        }
+        return items.filter { item in
             let passesFilter: Bool
             switch filter {
             case .all: passesFilter = true
@@ -73,92 +126,190 @@ final class ClipboardLibrary: ObservableObject {
             case .links: passesFilter = item.kind == .link
             case .images: passesFilter = item.kind == .image
             }
-            return passesFilter && item.matches(query)
+            return passesFilter && item.matches(trimmed)
         }
     }
 
     func togglePin(_ item: PasteItem) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items[index].isPinned.toggle()
-        reorderPinnedItem(at: index)
-        save()
+        let newState = !items[index].isPinned
+        items[index].isPinned = newState
+        if persistsHistory {
+            store.setPinned(id: item.id, isPinned: newState)
+        }
+        sortItems()
     }
 
     func remove(_ item: PasteItem) {
         items.removeAll { $0.id == item.id }
-        save()
+        if persistsHistory {
+            let removed = store.remove(id: item.id)
+            thumbnailCache.evict(paths: removed)
+        } else {
+            thumbnailCache.evict(paths: item.blobPaths)
+        }
     }
 
     func clearUnpinned() {
+        let removedItems = items.filter { !$0.isPinned }
         items.removeAll { !$0.isPinned }
-        save()
+        if persistsHistory {
+            let removed = store.clearUnpinned()
+            thumbnailCache.evict(paths: removed)
+        } else {
+            thumbnailCache.evict(paths: removedItems.flatMap(\.blobPaths))
+        }
     }
 
     func clearAll() {
         items.removeAll()
-        save()
+        if persistsHistory {
+            store.clearAll()
+        }
+        thumbnailCache.evictAll()
     }
 
-    func copy(_ item: PasteItem) {
-        item.write(to: pasteboard)
+    func copy(_ item: PasteItem, plainTextOnly: Bool = false) {
+        item.write(
+            to: pasteboard,
+            blobURLResolver: store.blobURL(for:),
+            plainTextOnly: plainTextOnly
+        )
         lastChangeCount = pasteboard.changeCount
         touch(item)
+    }
+
+    func addIgnoredBundleID(_ bundleID: String) {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !ignoredBundleIDs.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            ignoredBundleIDs.append(trimmed)
+        }
+    }
+
+    func removeIgnoredBundleID(_ bundleID: String) {
+        ignoredBundleIDs.removeAll { $0.caseInsensitiveCompare(bundleID) == .orderedSame }
+    }
+
+    @discardableResult
+    func captureFromPasteboard(
+        _ targetPasteboard: NSPasteboard,
+        frontmostApp: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
+        capturedAt: Date = .now
+    ) async -> PasteItem? {
+        guard let payload = PasteboardReader.readPayload(
+            from: targetPasteboard,
+            filterSensitiveContent: filterSensitiveContent,
+            customIgnoredBundleIDs: Set(ignoredBundleIDs),
+            frontmostApp: frontmostApp,
+            capturedAt: capturedAt
+        ) else {
+            return nil
+        }
+        guard let item = await ingestWorker.ingest(payload) else {
+            return nil
+        }
+        guard !isPaused else { return nil }
+        add(item)
+        return item
     }
 
     private func captureIfNeeded() {
         guard !isPaused, pasteboard.changeCount != lastChangeCount else { return }
         lastChangeCount = pasteboard.changeCount
-        guard let item = PasteItem.from(pasteboard: pasteboard,
-                                        sourceApp: NSWorkspace.shared.frontmostApplication?.localizedName) else { return }
-        add(item)
+        guard let payload = PasteboardReader.readPayload(
+            from: pasteboard,
+            filterSensitiveContent: filterSensitiveContent,
+            customIgnoredBundleIDs: Set(ignoredBundleIDs)
+        ) else {
+            return
+        }
+        let worker = ingestWorker
+        Task { [weak self] in
+            guard let item = await worker.ingest(payload) else { return }
+            guard let self, !self.isPaused else { return }
+            self.add(item)
+        }
     }
 
     func add(_ item: PasteItem) {
-        guard !item.fingerprint.isEmpty else { return }
-        if let existing = items.firstIndex(where: { $0.fingerprint == item.fingerprint }) {
-            var updated = items.remove(at: existing)
-            updated.createdAt = item.createdAt
-            updated.sourceApp = item.sourceApp ?? updated.sourceApp
-            items.insert(updated, at: 0)
+        guard !item.contentHash.isEmpty else { return }
+        let storedItem: PasteItem
+        if persistsHistory {
+            storedItem = store.upsert(item)
         } else {
-            items.insert(item, at: 0)
+            storedItem = item
         }
+
+        if let existing = items.firstIndex(where: { $0.id == storedItem.id || $0.contentHash == storedItem.contentHash }) {
+            if persistsHistory {
+                items[existing] = storedItem
+            } else {
+                var updated = items[existing]
+                updated.lastUsedAt = max(updated.lastUsedAt, item.lastUsedAt)
+                updated.sourceApp = item.sourceApp ?? updated.sourceApp
+                updated.sourceBundleID = item.sourceBundleID ?? updated.sourceBundleID
+                updated.richBlobPath = item.richBlobPath ?? updated.richBlobPath
+                updated.imageBlobPath = item.imageBlobPath ?? updated.imageBlobPath
+                updated.thumbBlobPath = item.thumbBlobPath ?? updated.thumbBlobPath
+                updated.pixelWidth = item.pixelWidth ?? updated.pixelWidth
+                updated.pixelHeight = item.pixelHeight ?? updated.pixelHeight
+                if !item.filePaths.isEmpty { updated.filePaths = item.filePaths }
+                updated.colorHex = item.colorHex ?? updated.colorHex
+                updated.isPinned = updated.isPinned || item.isPinned
+                items[existing] = updated
+            }
+        } else {
+            items.append(storedItem)
+        }
+
+        sortItems()
         trim()
-        save()
     }
 
-    private func touch(_ item: PasteItem) {
+    func touch(_ item: PasteItem, at date: Date = .now) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        var updated = items.remove(at: index)
-        updated.createdAt = .now
-        items.insert(updated, at: 0)
-        save()
+        items[index].lastUsedAt = date
+        if persistsHistory {
+            store.touch(id: item.id, at: date)
+        }
+        sortItems()
     }
 
-    private func reorderPinnedItem(at index: Int) {
-        guard items[index].isPinned else { return }
-        let item = items.remove(at: index)
-        let insertion = items.prefix { $0.isPinned }.count
-        items.insert(item, at: insertion)
+    private func sortItems() {
+        items.sort(by: PasteItem.sortComparator)
     }
 
     private func trim() {
+        if persistsHistory {
+            let removed = store.trim(capacity: capacity)
+            if !removed.isEmpty {
+                thumbnailCache.evict(paths: removed)
+            }
+        }
         guard items.count > capacity else { return }
+        sortItems()
         let pinned = items.filter(\.isPinned)
-        let recent = items.filter { !$0.isPinned }.prefix(max(0, capacity - pinned.count))
-        items = pinned + recent
+        let recent = items.filter { !$0.isPinned }
+        let keepCount = max(0, capacity - pinned.count)
+        let dropped = recent.dropFirst(keepCount)
+        if !dropped.isEmpty && !persistsHistory {
+            thumbnailCache.evict(paths: dropped.flatMap(\.blobPaths))
+        }
+        items = pinned + recent.prefix(keepCount)
     }
 
-    private func load() {
-        guard persistsHistory, let data = defaults.data(forKey: Keys.history),
-              let saved = try? JSONDecoder().decode([PasteItem].self, from: data) else { return }
-        items = saved
-        trim()
+    private static func normalizeBundleIDs(_ raw: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for entry in raw {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
     }
-
-    private func save() {
-        guard persistsHistory, let data = try? JSONEncoder().encode(items) else { return }
-        defaults.set(data, forKey: Keys.history)
-    }
-
 }

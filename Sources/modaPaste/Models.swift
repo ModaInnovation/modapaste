@@ -45,10 +45,12 @@ enum PasteHotKeyAction: String, CaseIterable, HotKeyAction {
     }
 }
 
-enum ClipboardKind: String, CaseIterable, Codable, Hashable, Identifiable {
+enum ClipboardKind: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case text
     case link
     case image
+    case file
+    case color
 
     var id: Self { self }
 
@@ -57,6 +59,8 @@ enum ClipboardKind: String, CaseIterable, Codable, Hashable, Identifiable {
         case .text: "text.alignleft"
         case .link: "link"
         case .image: "photo"
+        case .file: "doc"
+        case .color: "paintpalette"
         }
     }
 
@@ -65,11 +69,13 @@ enum ClipboardKind: String, CaseIterable, Codable, Hashable, Identifiable {
         case .text: tr("文本", "Text")
         case .link: tr("链接", "Links")
         case .image: tr("图片", "Images")
+        case .file: tr("文件", "Files")
+        case .color: tr("颜色", "Colors")
         }
     }
 }
 
-enum PasteFilter: String, CaseIterable, Identifiable {
+enum PasteFilter: String, CaseIterable, Identifiable, Sendable {
     case all
     case pinned
     case text
@@ -89,36 +95,103 @@ enum PasteFilter: String, CaseIterable, Identifiable {
     }
 }
 
-struct PasteItem: Identifiable, Codable, Hashable {
+struct PasteItem: Identifiable, Codable, Hashable, Sendable {
     let id: UUID
     var kind: ClipboardKind
+    var contentHash: String
     var text: String
-    var imageData: Data?
-    var createdAt: Date
-    var isPinned: Bool
+    var richBlobPath: String?
+    var imageBlobPath: String?
+    var thumbBlobPath: String?
+    var filePaths: [String]
+    var colorHex: String?
+    var sourceBundleID: String?
     var sourceApp: String?
+    var charCount: Int
+    var pixelWidth: Int?
+    var pixelHeight: Int?
+    var isPinned: Bool
+    var createdAt: Date
+    var lastUsedAt: Date
 
-    init(id: UUID = UUID(), kind: ClipboardKind, text: String, imageData: Data? = nil,
-         createdAt: Date = .now, isPinned: Bool = false, sourceApp: String? = nil) {
+    init(
+        id: UUID = UUID(),
+        kind: ClipboardKind,
+        contentHash: String? = nil,
+        text: String,
+        richBlobPath: String? = nil,
+        imageBlobPath: String? = nil,
+        thumbBlobPath: String? = nil,
+        filePaths: [String] = [],
+        colorHex: String? = nil,
+        sourceBundleID: String? = nil,
+        sourceApp: String? = nil,
+        charCount: Int? = nil,
+        pixelWidth: Int? = nil,
+        pixelHeight: Int? = nil,
+        isPinned: Bool = false,
+        createdAt: Date = .now,
+        lastUsedAt: Date? = nil
+    ) {
         self.id = id
         self.kind = kind
         self.text = text
-        self.imageData = imageData
-        self.createdAt = createdAt
-        self.isPinned = isPinned
+        self.richBlobPath = richBlobPath
+        self.imageBlobPath = imageBlobPath
+        self.thumbBlobPath = thumbBlobPath
+        self.filePaths = filePaths
+        self.colorHex = colorHex ?? (kind == .color ? ClipboardClassifier.parseColorHex(text) : nil)
+        self.sourceBundleID = sourceBundleID
         self.sourceApp = sourceApp
+        self.charCount = charCount ?? text.count
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.isPinned = isPinned
+        self.createdAt = createdAt
+        self.lastUsedAt = lastUsedAt ?? createdAt
+
+        if let contentHash, !contentHash.isEmpty {
+            self.contentHash = contentHash
+        } else {
+            switch kind {
+            case .file:
+                self.contentHash = ClipboardClassifier.sha256Hex(kind: .file, filePaths: filePaths)
+            case .image:
+                self.contentHash = ClipboardClassifier.sha256Hex(kind: .image, text: imageBlobPath ?? id.uuidString)
+            case .text, .link, .color:
+                self.contentHash = ClipboardClassifier.sha256Hex(kind: kind, text: text)
+            }
+        }
     }
 
     var title: String {
         switch kind {
-        case .image: tr("图片", "Image")
-        case .link, .text: text.isEmpty ? tr("空白内容", "Blank content") : text
+        case .image:
+            return tr("图片", "Image")
+        case .file:
+            if filePaths.isEmpty {
+                return text.isEmpty ? tr("文件", "File") : text
+            }
+            if filePaths.count == 1 {
+                return URL(fileURLWithPath: filePaths[0]).lastPathComponent
+            }
+            let first = URL(fileURLWithPath: filePaths[0]).lastPathComponent
+            return tr("\(first) 等 \(filePaths.count) 个文件", "\(first) +\(filePaths.count - 1) more")
+        case .color:
+            return colorHex ?? text
+        case .link, .text:
+            return text.isEmpty ? tr("空白内容", "Blank content") : text
         }
     }
 
     var preview: String {
         switch kind {
-        case .image: return tr("图片内容", "Image content")
+        case .image:
+            return tr("图片内容", "Image content")
+        case .file:
+            return title
+        case .color:
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
         case .link, .text:
             let value = text.replacingOccurrences(of: "\n", with: " ")
                 .replacingOccurrences(of: "\t", with: " ")
@@ -127,43 +200,85 @@ struct PasteItem: Identifiable, Codable, Hashable {
         }
     }
 
+    var dimensionsLabel: String? {
+        guard let pixelWidth, let pixelHeight, pixelWidth > 0, pixelHeight > 0 else {
+            return nil
+        }
+        return "\(pixelWidth) × \(pixelHeight)"
+    }
+
+    var blobPaths: [String] {
+        [richBlobPath, imageBlobPath, thumbBlobPath].compactMap { $0 }
+    }
+
+    var filePathsJSON: String? {
+        guard !filePaths.isEmpty,
+              let data = try? JSONEncoder().encode(filePaths),
+              let json = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return json
+    }
+
     var searchableText: String {
-        [text, sourceApp ?? "", kind.title].joined(separator: " ").lowercased()
-    }
-
-    var fingerprint: String {
-        if kind == .image, let imageData {
-            return kind.rawValue + imageData.base64EncodedString()
-        }
-        return kind.rawValue + text
-    }
-
-    static func from(pasteboard: NSPasteboard, sourceApp: String?) -> PasteItem? {
-        if let value = pasteboard.string(forType: .string), !value.isEmpty {
-            let kind: ClipboardKind = URL(string: value)?.scheme != nil ? .link : .text
-            return PasteItem(kind: kind, text: value, sourceApp: sourceApp)
-        }
-
-        guard let image = NSImage(pasteboard: pasteboard), let tiff = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff),
-              let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
-        return PasteItem(kind: .image, text: "", imageData: png, sourceApp: sourceApp)
-    }
-
-    func write(to pasteboard: NSPasteboard) {
-        pasteboard.clearContents()
-        switch kind {
-        case .text, .link:
-            pasteboard.setString(text, forType: .string)
-        case .image:
-            if let imageData {
-                pasteboard.setData(imageData, forType: .png)
-            }
-        }
+        let fileNames = filePaths.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: " ")
+        return [text, fileNames, colorHex ?? "", sourceApp ?? "", sourceBundleID ?? "", kind.title]
+            .joined(separator: " ")
+            .lowercased()
     }
 
     func matches(_ query: String) -> Bool {
-        query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || searchableText.localizedCaseInsensitiveContains(query.trimmingCharacters(in: .whitespacesAndNewlines))
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || searchableText.localizedCaseInsensitiveContains(trimmed)
+    }
+
+    /// Global sorting invariant: `(is_pinned DESC, last_used_at DESC)` with deterministic tie-breakers.
+    static func sortComparator(_ lhs: PasteItem, _ rhs: PasteItem) -> Bool {
+        if lhs.isPinned != rhs.isPinned {
+            return lhs.isPinned
+        }
+        if lhs.lastUsedAt != rhs.lastUsedAt {
+            return lhs.lastUsedAt > rhs.lastUsedAt
+        }
+        if lhs.createdAt != rhs.createdAt {
+            return lhs.createdAt > rhs.createdAt
+        }
+        return lhs.id.uuidString < rhs.id.uuidString
+    }
+
+    func write(
+        to pasteboard: NSPasteboard,
+        blobURLResolver: ((String) -> URL?)? = nil,
+        plainTextOnly: Bool = false
+    ) {
+        pasteboard.clearContents()
+        switch kind {
+        case .file:
+            let urls = filePaths.map { URL(fileURLWithPath: $0) as NSURL }
+            if !urls.isEmpty {
+                pasteboard.writeObjects(urls)
+            } else if !text.isEmpty {
+                pasteboard.setString(text, forType: .string)
+            }
+        case .image:
+            if let imageBlobPath,
+               let url = blobURLResolver?(imageBlobPath),
+               let data = try? Data(contentsOf: url) {
+                pasteboard.setData(data, forType: .png)
+            }
+        case .text, .link, .color:
+            pasteboard.setString(text, forType: .string)
+            if !plainTextOnly,
+               let richBlobPath,
+               let url = blobURLResolver?(richBlobPath),
+               let richData = try? Data(contentsOf: url) {
+                let ext = url.pathExtension.lowercased()
+                if ext == "rtf" {
+                    pasteboard.setData(richData, forType: .rtf)
+                } else if ext == "html" {
+                    pasteboard.setData(richData, forType: .html)
+                }
+            }
+        }
     }
 }
