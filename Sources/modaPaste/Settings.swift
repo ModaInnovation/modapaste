@@ -68,20 +68,13 @@ struct SettingsView: View {
                     hotKeys: controller.hotKeys
                 )
             case .general:
-                GeneralPreferences(loginItem: controller.loginItem)
+                GeneralPreferences(controller: controller, loginItem: controller.loginItem)
             case .updates:
                 ModaUpdateView(
                     productSuffix: "Paste",
                     appIcon: PasteAssets.appIcon,
                     repositoryURL: URL(string: "https://github.com/ModaInnovation/modapaste")!,
                     releasesURL: URL(string: "https://github.com/ModaInnovation/modapaste/releases")!
-                )
-                ModaDiagnosticsSection(
-                    config: PasteDiagnostics.feedbackConfig,
-                    center: controller.diagnostics,
-                    extraSectionsProvider: {
-                        controller.diagnosticContributor().diagnosticSections()
-                    }
                 )
             }
         }
@@ -183,6 +176,7 @@ private struct ClipboardPreferences: View {
 }
 
 private struct GeneralPreferences: View {
+    @ObservedObject var controller: PasteController
     @ObservedObject var loginItem: LoginItemController
     @Bindable private var appLocale = ModaLocale.shared
 
@@ -225,6 +219,14 @@ private struct GeneralPreferences: View {
                 .fixedSize()
             }
         }
+
+        ModaDiagnosticsSection(
+            config: PasteDiagnostics.feedbackConfig,
+            center: controller.diagnostics,
+            extraSectionsProvider: {
+                controller.diagnosticContributor().diagnosticSections()
+            }
+        )
         .onAppear { loginItem.refresh() }
     }
 }
