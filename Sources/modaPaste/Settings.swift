@@ -116,20 +116,49 @@ private struct ClipboardPreferences: View {
         }
 
         ModaSettingsSection(tr("剪贴板行为", "Clipboard Behavior")) {
+            ModaSettingRow(
+                tr("面板位置", "Panel placement"),
+                "macwindow.on.rectangle",
+                detail: tr("通过快捷键呼出时的默认出现位置。点击菜单栏图标时始终锚定在菜单栏下方。",
+                           "Default position when opened via shortcut. Clicking the menu bar icon always anchors below it.")
+            ) {
+                Picker(tr("面板位置", "Panel placement"), selection: $controller.panelPlacement) {
+                    ForEach(PanelPlacementPreference.allCases) { placement in
+                        Text(placement.title).tag(placement)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+            ModaSettingsDivider()
+            ModaSettingRow(
+                tr("显示预览栏", "Show preview pane"),
+                "sidebar.right",
+                detail: tr("在面板右侧实时预览选中项的完整内容与详情。",
+                           "Show a live preview of the selected item on the right side of the panel.")
+            ) {
+                Toggle(tr("显示预览栏", "Show preview pane"), isOn: $controller.showPreview)
+                    .labelsHidden()
+            }
+            ModaSettingsDivider()
             ModaPermissionRow(
                 tr("粘贴到原应用", "Paste into the previous app"),
+                kind: .postEvent,
+                monitor: controller.permissionMonitor,
                 symbol: "doc.on.clipboard",
                 detail: controller.pasteAccess
                     ? nil
                     : PostEventAccess.guidance(appName: "modaPaste"),
-                status: controller.pasteAccessStatus,
                 actionTitle: tr("前往授权", "Grant Access"),
                 prominentAction: true,
-                onAction: { _ = controller.requestPasteAccess() },
-                onRefresh: controller.refreshPasteAccess
+                onAction: { _ = controller.requestPasteAccess() }
             )
             ModaSettingsDivider()
-            ModaSettingRow(tr("暂停记录", "Pause recording"), "pause.circle") {
+            let pauseDetail: String? = library.remainingPauseMinutes().map {
+                tr("定时暂停中，将在约 \($0) 分钟后自动恢复。",
+                   "Paused temporarily; auto-resumes in about \($0) min.")
+            }
+            ModaSettingRow(tr("暂停记录", "Pause recording"), "pause.circle", detail: pauseDetail) {
                 Toggle(tr("暂停记录", "Pause recording"), isOn: $library.isPaused)
                     .labelsHidden()
             }
@@ -344,5 +373,134 @@ private struct GeneralPreferences: View {
             }
         )
         .onAppear { loginItem.refresh() }
+    }
+}
+
+struct OnboardingView: View {
+    @ObservedObject var controller: PasteController
+    let onFinish: () -> Void
+    @ViewState private var currentStep = 0
+
+    private var steps: [ModaOnboardingStep] {
+        [
+            ModaOnboardingStep(
+                id: "shortcut",
+                title: tr("随时呼出剪贴板历史", "Open clipboard history anywhere"),
+                subtitle: tr("按下全局快捷键即可弹出快速检索与预览面板，也可随时在此修改。",
+                             "Press the global shortcut to summon the quick search and preview panel. You can change it now."),
+                symbol: "keyboard"
+            ),
+            ModaOnboardingStep(
+                id: "permission",
+                title: tr("自动粘贴权限（可选）", "Auto-paste permission (optional)"),
+                subtitle: tr("授权后按回车可直接粘贴回原应用；跳过也能正常记录并自动复制到剪贴板。",
+                             "Grant access to paste directly into the previous app on Return. Skipping still records and copies to the clipboard."),
+                symbol: "doc.on.clipboard"
+            ),
+            ModaOnboardingStep(
+                id: "privacy",
+                title: tr("隐私保护已默认开启", "Privacy protection is on by default"),
+                subtitle: tr("所有历史记录仅保存在这台 Mac 上，敏感内容自动跳过。",
+                             "All history stays on this Mac only, and sensitive items are skipped automatically."),
+                symbol: "lock.shield"
+            ),
+        ]
+    }
+
+    var body: some View {
+        ModaOnboardingFlow(
+            productSuffix: "Paste",
+            appIcon: PasteAssets.appIcon,
+            steps: steps,
+            currentStep: $currentStep,
+            onSkip: onFinish,
+            onComplete: onFinish
+        ) { index in
+            switch index {
+            case 0:
+                shortcutStep
+            case 1:
+                permissionStep
+            default:
+                privacyStep
+            }
+        }
+        .frame(width: 540, height: 420)
+        .onAppear {
+            controller.refreshPasteAccess()
+        }
+    }
+
+    private var shortcutStep: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ModaSettingsCard {
+                ModaHotKeyRow(
+                    action: .togglePanel,
+                    symbol: "keyboard",
+                    detail: tr("默认使用 ⌥⌘V 呼出，支持现场录制自定义快捷键。",
+                               "Defaults to ⌥⌘V. Click to record a custom shortcut right away."),
+                    center: controller.hotKeys,
+                    allowClear: true,
+                    showsInlineError: true
+                )
+            }
+            Text(tr("提示：打开面板后可用 ↑/↓ 选择、↩ 粘贴、⇧↩ 纯文本、⌘P 置顶、⌘1–⌘9 直达。",
+                    "Tip: Inside the panel, use ↑/↓ to select, ↩ to paste, ⇧↩ for plain text, ⌘P to pin, and ⌘1–⌘9 for quick paste."))
+                .font(ModaTypography.caption)
+                .foregroundStyle(ModaTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var permissionStep: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ModaSettingsCard {
+                ModaPermissionRow(
+                    tr("粘贴到原应用", "Paste into the previous app"),
+                    kind: .postEvent,
+                    monitor: controller.permissionMonitor,
+                    symbol: "hand.raised",
+                    detail: controller.pasteAccess
+                        ? tr("已就绪，选择记录后将自动粘贴回上一个应用。",
+                             "Ready. Selecting an item will paste it back into the previous app.")
+                        : tr("未授权时仍可正常复制，随后按 ⌘V 粘贴。",
+                             "Without permission, items are still copied so you can press ⌘V."),
+                    actionTitle: tr("开启权限", "Enable"),
+                    prominentAction: true,
+                    onAction: { _ = controller.requestPasteAccess() }
+                )
+            }
+            Text(tr("你可以现在跳过，之后随时在「设置 → 剪贴板」中开启。",
+                    "You can skip this now and enable it anytime in Settings → Clipboard."))
+                .font(ModaTypography.caption)
+                .foregroundStyle(ModaTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var privacyStep: some View {
+        ModaSettingsCard(paddingHorizontal: 14, paddingVertical: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                Label(
+                    tr("自动跳过 \(PrivacyPolicy.defaultProtectedApps.count) 款常见密码管理器与钥匙串应用。",
+                       "Automatically skips \(PrivacyPolicy.defaultProtectedApps.count) password managers and keychain apps."),
+                    systemImage: "checkmark.shield"
+                )
+                .font(ModaTypography.body)
+                Label(
+                    tr("自动忽略系统标记为隐藏或临时的剪贴板内容。",
+                       "Automatically ignores clipboard items marked concealed or transient."),
+                    systemImage: "eye.slash"
+                )
+                .font(ModaTypography.body)
+                Label(
+                    tr("可在设置中随时添加自定义忽略应用或暂停记录。",
+                       "Add custom ignored apps or pause recording anytime in Settings."),
+                    systemImage: "slider.horizontal.3"
+                )
+                .font(ModaTypography.body)
+            }
+            .foregroundStyle(ModaTheme.textPrimary)
+        }
     }
 }

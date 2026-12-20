@@ -1,0 +1,513 @@
+import AppKit
+import Carbon.HIToolbox
+import Foundation
+import ModaAppCore
+import ModaDesign
+import ModaHotKey
+import ModaPermissions
+import os
+import Testing
+@testable import modaPaste
+
+@MainActor
+private final class DummyHotKeyBackend: HotKeyRegistrationBackend {
+    func installHandler(onHotKey: @escaping @MainActor (UInt32) -> Void) -> OSStatus { noErr }
+    func removeHandler() {}
+    func isReservedBySystem(_ combo: KeyCombo) -> Bool { false }
+    func register(_ combo: KeyCombo) -> Result<HotKeyRegistrationToken, HotKeyFailureReason> {
+        .success(HotKeyRegistrationToken(rawValue: 1))
+    }
+    func unregister(_ token: HotKeyRegistrationToken) {}
+}
+
+private func makeTempStore() throws -> (HistoryStore, URL) {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("modapaste-hud-test-\(UUID().uuidString)", isDirectory: true)
+    let store = try HistoryStore(directoryURL: dir, inMemory: true)
+    return (store, dir)
+}
+
+@Suite("modaPaste HUD, Keyboard, Placement & Flow", .serialized)
+struct HUDKeyboardAndFlowTests {
+    // MARK: - Keyboard State Machine
+
+    @Test("Keyboard resolver handles navigation, wraparound, IME guard, and all HUD shortcuts")
+    func keyboardResolverCoversAllShortcuts() {
+        // IME marked text always passes through.
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_DownArrow),
+                modifiers: [],
+                hasMarkedText: true,
+                hasQuery: false,
+                itemCount: 5,
+                selectedIndex: 0
+            ) == nil
+        )
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_Return),
+                modifiers: [],
+                hasMarkedText: true,
+                hasQuery: true,
+                itemCount: 5,
+                selectedIndex: 0
+            ) == nil
+        )
+
+        // Wraparound ↑ / ↓ and ⌃P / ⌃N
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_UpArrow), modifiers: [], hasMarkedText: false,
+                hasQuery: false, itemCount: 3, selectedIndex: 0
+            ) == .moveSelection(2)
+        )
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_DownArrow), modifiers: [], hasMarkedText: false,
+                hasQuery: false, itemCount: 3, selectedIndex: 2
+            ) == .moveSelection(0)
+        )
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_ANSI_P), modifiers: [.control], hasMarkedText: false,
+                hasQuery: false, itemCount: 3, selectedIndex: 1
+            ) == .moveSelection(0)
+        )
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_ANSI_N), modifiers: [.control], hasMarkedText: false,
+                hasQuery: false, itemCount: 3, selectedIndex: 1
+            ) == .moveSelection(2)
+        )
+
+        // ↩ and ⇧↩
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_Return), modifiers: [], hasMarkedText: false,
+                hasQuery: false, itemCount: 2, selectedIndex: 0
+            ) == .pasteSelected(plainTextOnly: false)
+        )
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_Return), modifiers: [.shift], hasMarkedText: false,
+                hasQuery: false, itemCount: 2, selectedIndex: 0
+            ) == .pasteSelected(plainTextOnly: true)
+        )
+
+        // ⌘C (copy only vs text selection pass-through)
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_ANSI_C), modifiers: [.command], hasMarkedText: false,
+                hasQuery: false, itemCount: 2, selectedIndex: 0, searchFieldHasTextSelection: false
+            ) == .copySelectedOnly
+        )
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_ANSI_C), modifiers: [.command], hasMarkedText: false,
+                hasQuery: true, itemCount: 2, selectedIndex: 0, searchFieldHasTextSelection: true
+            ) == nil
+        )
+
+        // ⌘1..⌘9
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_ANSI_1), modifiers: [.command], hasMarkedText: false,
+                hasQuery: false, itemCount: 9, selectedIndex: 0
+            ) == .pasteIndex(0)
+        )
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_ANSI_9), modifiers: [.command], hasMarkedText: false,
+                hasQuery: false, itemCount: 9, selectedIndex: 0
+            ) == .pasteIndex(8)
+        )
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_ANSI_5), modifiers: [.command], hasMarkedText: false,
+                hasQuery: false, itemCount: 3, selectedIndex: 0
+            ) == nil
+        )
+
+        // ⌘P & ⌘⌫
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_ANSI_P), modifiers: [.command], hasMarkedText: false,
+                hasQuery: false, itemCount: 3, selectedIndex: 1
+            ) == .togglePinSelected
+        )
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_Delete), modifiers: [.command], hasMarkedText: false,
+                hasQuery: false, itemCount: 3, selectedIndex: 1
+            ) == .deleteSelected
+        )
+
+        // Tab / ⇧Tab
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_Tab), modifiers: [], hasMarkedText: false,
+                hasQuery: false, itemCount: 0, selectedIndex: nil
+            ) == .cycleFilter(forward: true)
+        )
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_Tab), modifiers: [.shift], hasMarkedText: false,
+                hasQuery: false, itemCount: 0, selectedIndex: nil
+            ) == .cycleFilter(forward: false)
+        )
+
+        // Two-stage Esc
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_Escape), modifiers: [], hasMarkedText: false,
+                hasQuery: true, itemCount: 1, selectedIndex: 0
+            ) == .clearQuery
+        )
+        #expect(
+            PasteKeyCommandResolver.resolve(
+                keyCode: UInt16(kVK_Escape), modifiers: [], hasMarkedText: false,
+                hasQuery: false, itemCount: 1, selectedIndex: 0
+            ) == .closePanel
+        )
+    }
+
+    @MainActor
+    @Test("Controller keyboard commands cycle filters, pin, delete, and run two-stage Escape")
+    func controllerExecutesKeyboardCommands() throws {
+        let suite = "modaPaste.tests.kb.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pbName = NSPasteboard.Name("modaPaste.tests.kb.pb.\(UUID().uuidString)")
+        let pb = NSPasteboard(name: pbName)
+        defer { pb.releaseGlobally() }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb)
+        let now = Date()
+        let first = PasteItem(kind: .text, text: "Alpha", createdAt: now.addingTimeInterval(-30))
+        let second = PasteItem(kind: .text, text: "Beta", createdAt: now.addingTimeInterval(-20))
+        let third = PasteItem(kind: .text, text: "Gamma", createdAt: now.addingTimeInterval(-10))
+        library.add(first)
+        library.add(second)
+        library.add(third)
+
+        let controller = PasteController(
+            library: library,
+            hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
+            defaults: defaults,
+            postEventPreflight: { false },
+            toastPresenter: { _, _ in }
+        )
+        controller.selectedID = third.id
+
+        // Move down -> second
+        #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_DownArrow), modifiers: [], hasMarkedText: false))
+        #expect(controller.selectedID == second.id)
+
+        // Pin second via ⌘P -> stays selected and moves to top
+        #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_ANSI_P), modifiers: [.command], hasMarkedText: false))
+        #expect(controller.selectedID == second.id)
+        #expect(controller.currentMatches().first?.id == second.id)
+        #expect(controller.currentMatches().first?.isPinned == true)
+
+        // Tab cycles through all 7 filters including files & colors
+        var seen: [PasteFilter] = [controller.filter]
+        for _ in 0..<PasteFilter.allCases.count {
+            #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Tab), modifiers: [], hasMarkedText: false))
+            seen.append(controller.filter)
+        }
+        #expect(seen.contains(.files))
+        #expect(seen.contains(.colors))
+        #expect(controller.filter == .all)
+
+        // Two-stage Esc: clears query first, then handles closePanel
+        controller.query = "Alpha"
+        #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Escape), modifiers: [], hasMarkedText: false))
+        #expect(controller.query == "")
+        #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Escape), modifiers: [], hasMarkedText: false))
+
+        // Delete top item via ⌘⌫ -> next item selected
+        controller.selectedID = second.id
+        #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Delete), modifiers: [.command], hasMarkedText: false))
+        #expect(controller.currentMatches().count == 2)
+        #expect(controller.selectedID == third.id)
+
+        // ⌘C copies only without opening settings
+        #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_ANSI_C), modifiers: [.command], hasMarkedText: false))
+        #expect(pb.string(forType: .string) == "Gamma")
+    }
+
+    // MARK: - Dual-Mode Placement
+
+    @Test("PanelPlacementCalculator computes Spotlight center, cursor clamping, and menu bar anchor")
+    func placementCalculatorHandlesAllModes() {
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let size = CGSize(width: 720, height: 480)
+
+        // Hotkey + center: horizontally centered, top edge ~22% below top of visibleFrame
+        let centered = PanelPlacementCalculator.frame(
+            size: size,
+            visibleFrame: visible,
+            invocation: .hotkey,
+            preference: .center,
+            statusItemFrame: CGRect(x: 1200, y: 900, width: 24, height: 24),
+            cursorLocation: CGPoint(x: 100, y: 100)
+        )
+        #expect(abs(centered.midX - visible.midX) < 0.5)
+        let topDistanceFraction = (visible.maxY - centered.maxY) / visible.height
+        #expect(abs(topDistanceFraction - 0.22) < 0.01)
+
+        // Menu bar invocation always anchors beneath the status item even when pref is .center
+        let statusAnchor = CGRect(x: 1380, y: 900, width: 24, height: 24)
+        let menuBarAnchored = PanelPlacementCalculator.frame(
+            size: size,
+            visibleFrame: visible,
+            invocation: .menuBar,
+            preference: .center,
+            statusItemFrame: statusAnchor,
+            cursorLocation: CGPoint(x: 200, y: 200),
+            padding: 10
+        )
+        #expect(menuBarAnchored.maxX <= visible.maxX - 10)
+        #expect(menuBarAnchored.minX >= visible.minX + 10)
+        #expect(menuBarAnchored.maxY <= statusAnchor.minY)
+
+        // Cursor mode near right/bottom edge flips and clamps inside visibleFrame
+        let nearCorner = PanelPlacementCalculator.frame(
+            size: size,
+            visibleFrame: visible,
+            invocation: .hotkey,
+            preference: .cursor,
+            statusItemFrame: nil,
+            cursorLocation: CGPoint(x: 1430, y: 20),
+            padding: 10
+        )
+        #expect(nearCorner.maxX <= visible.maxX - 10)
+        #expect(nearCorner.minX >= visible.minX + 10)
+        #expect(nearCorner.minY >= visible.minY + 10)
+        #expect(nearCorner.maxY <= visible.maxY - 10)
+    }
+
+    // MARK: - Onboarding Legacy Auto-Skip
+
+    @Test("Onboarding skips automatically for returning users with history or legacy prefs")
+    func onboardingSkipsForLegacyUsers() {
+        // Fresh user -> shows onboarding
+        let freshSuite = "modaPaste.tests.onboard.fresh.\(UUID().uuidString)"
+        let freshDefaults = UserDefaults(suiteName: freshSuite)!
+        defer { freshDefaults.removePersistentDomain(forName: freshSuite) }
+        #expect(OnboardingState.shouldShow(defaults: freshDefaults, hasExistingHistory: false))
+
+        // Existing history -> auto-skips and persists completedKey
+        let historySuite = "modaPaste.tests.onboard.history.\(UUID().uuidString)"
+        let historyDefaults = UserDefaults(suiteName: historySuite)!
+        defer { historyDefaults.removePersistentDomain(forName: historySuite) }
+        #expect(!OnboardingState.shouldShow(defaults: historyDefaults, hasExistingHistory: true))
+        #expect(historyDefaults.bool(forKey: OnboardingState.completedKey))
+
+        // Legacy UserDefaults key -> auto-skips and persists completedKey
+        let prefSuite = "modaPaste.tests.onboard.pref.\(UUID().uuidString)"
+        let prefDefaults = UserDefaults(suiteName: prefSuite)!
+        defer { prefDefaults.removePersistentDomain(forName: prefSuite) }
+        prefDefaults.set(100, forKey: "modaPaste.capacity")
+        #expect(!OnboardingState.shouldShow(defaults: prefDefaults, hasExistingHistory: false))
+        #expect(prefDefaults.bool(forKey: OnboardingState.completedKey))
+    }
+
+    // MARK: - Graceful Paste Fallback & Focus Polling
+
+    @MainActor
+    @Test("Paste without permission copies and shows 1.4s toast without opening System Settings")
+    func pasteWithoutPermissionGracefulFallback() throws {
+        let suite = "modaPaste.tests.fallback.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pbName = NSPasteboard.Name("modaPaste.tests.fallback.pb.\(UUID().uuidString)")
+        let pb = NSPasteboard(name: pbName)
+        defer { pb.releaseGlobally() }
+
+        var requestCalls = 0
+        var openSettingsCalls = 0
+        var pasteCommandCalls = 0
+        var toasts: [ToastNotificationPayload] = []
+
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb)
+        let item = PasteItem(kind: .text, text: "Graceful copy")
+        library.add(item)
+
+        let controller = PasteController(
+            library: library,
+            hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
+            defaults: defaults,
+            postEventPreflight: { false },
+            postEventRequest: {
+                requestCalls += 1
+                return false
+            },
+            openSettingsURL: { _ in
+                openSettingsCalls += 1
+                return true
+            },
+            pasteCommandSender: {
+                pasteCommandCalls += 1
+                return nil
+            },
+            toastPresenter: { payload, _ in
+                toasts.append(payload)
+            }
+        )
+
+        controller.executePaste(item, targetPID: 9999, activateTarget: { true })
+
+        #expect(pb.string(forType: .string) == "Graceful copy")
+        #expect(requestCalls == 0)
+        #expect(openSettingsCalls == 0)
+        #expect(pasteCommandCalls == 0)
+        #expect(toasts.count == 1)
+        #expect(abs((toasts.first?.duration ?? 0) - 1.4) < 0.01)
+        #expect(toasts.first?.actionTitle != nil)
+    }
+
+    @MainActor
+    @Test("Paste with permission polls target PID focus before sending Command+V")
+    func pasteWithPermissionPollsFocus() async throws {
+        let suite = "modaPaste.tests.focus.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pbName = NSPasteboard.Name("modaPaste.tests.focus.pb.\(UUID().uuidString)")
+        let pb = NSPasteboard(name: pbName)
+        defer { pb.releaseGlobally() }
+
+        var polls = 0
+        let sleepDurations = OSAllocatedUnfairLock<[UInt64]>(initialState: [])
+        var sentCount = 0
+        let targetPID: pid_t = 4242
+
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb)
+        let item = PasteItem(kind: .text, text: "Auto pasted")
+        library.add(item)
+
+        let controller = PasteController(
+            library: library,
+            hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
+            defaults: defaults,
+            postEventPreflight: { true },
+            pasteCommandSender: {
+                sentCount += 1
+                return nil
+            },
+            toastPresenter: { _, _ in },
+            frontmostPIDProvider: {
+                polls += 1
+                return polls >= 3 ? targetPID : 1111
+            },
+            sleepNanoseconds: { nanos in
+                sleepDurations.withLock { $0.append(nanos) }
+            }
+        )
+
+        controller.executePaste(item, targetPID: targetPID, activateTarget: { true })
+
+        for _ in 0..<20 where sentCount == 0 {
+            await Task.yield()
+        }
+
+        #expect(sentCount == 1)
+        #expect(polls == 3)
+        // Two 10ms poll sleeps + one 20ms settle buffer
+        #expect(sleepDurations.withLock { $0 } == [10_000_000, 10_000_000, 20_000_000])
+    }
+
+    // MARK: - 15-Minute Timed Pause
+
+    @MainActor
+    @Test("15-minute timed pause auto-resumes and syncs lastChangeCount")
+    func timedPauseAutoResumesAndSyncsChangeCount() throws {
+        let suite = "modaPaste.tests.pause.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pbName = NSPasteboard.Name("modaPaste.tests.pause.pb.\(UUID().uuidString)")
+        let pb = NSPasteboard(name: pbName)
+        defer { pb.releaseGlobally() }
+
+        var currentDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb, now: { currentDate })
+
+        library.pause(for: ClipboardLibrary.timedPause15Minutes)
+        #expect(library.isPaused)
+        #expect(library.remainingPauseMinutes() == 15)
+
+        // Simulate user copying sensitive content during the paused window
+        pb.clearContents()
+        pb.setString("copied-while-paused", forType: .string)
+        let pausedChangeCount = pb.changeCount
+        library.pollOnce()
+        #expect(library.isPaused)
+        #expect(library.items.isEmpty)
+
+        // Advance clock 10 minutes -> still paused
+        currentDate = currentDate.addingTimeInterval(10 * 60)
+        library.pollOnce()
+        #expect(library.isPaused)
+        #expect(library.remainingPauseMinutes() == 5)
+
+        // Advance clock past 15 minutes -> auto-resumes and syncs changeCount without ingesting paused copy
+        currentDate = currentDate.addingTimeInterval(5 * 60 + 1)
+        library.pollOnce()
+        #expect(!library.isPaused)
+        #expect(library.pausedUntil == nil)
+        #expect(library.currentLastChangeCount == pausedChangeCount)
+        #expect(library.items.isEmpty)
+    }
+
+    // MARK: - Color Formats & Filter Expansion
+
+    @Test("Color format helper produces HEX, RGB, and HSL strings")
+    func colorFormatsConversion() {
+        let indigo = ClipboardClassifier.colorFormats(fromHex: "#515ADD")
+        #expect(indigo?.hex == "#515ADD")
+        #expect(indigo?.rgb == "rgb(81, 90, 221)")
+        #expect(indigo?.hsl.hasPrefix("hsl(") == true)
+
+        let translucent = ClipboardClassifier.colorFormats(fromHex: "#FF000080")
+        #expect(translucent?.rgb.hasPrefix("rgba(255, 0, 0,") == true)
+        #expect(translucent?.hsl.hasPrefix("hsla(") == true)
+    }
+
+    @MainActor
+    @Test("PasteFilter supports files and colors in both library and SQLite store search")
+    func filterSupportsFilesAndColors() throws {
+        let suite = "modaPaste.tests.filters.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store)
+        library.add(PasteItem(kind: .file, text: "report.pdf", filePaths: ["/tmp/report.pdf"]))
+        library.add(PasteItem(kind: .color, text: "#515ADD", colorHex: "#515ADD"))
+        library.add(PasteItem(kind: .text, text: "plain note"))
+
+        #expect(library.filtered(query: "", filter: .files).count == 1)
+        #expect(library.filtered(query: "report", filter: .files).count == 1)
+        #expect(library.filtered(query: "", filter: .colors).count == 1)
+        #expect(library.filtered(query: "515ADD", filter: .colors).count == 1)
+    }
+}

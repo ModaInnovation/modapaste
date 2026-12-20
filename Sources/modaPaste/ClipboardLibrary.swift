@@ -4,15 +4,27 @@ import Foundation
 
 @MainActor
 final class ClipboardLibrary: ObservableObject {
+    static let timedPause15Minutes: TimeInterval = 15 * 60
+
     @Published private(set) var items: [PasteItem] = [] {
         didSet {
             libraryVersion &+= 1
         }
     }
+    @Published private(set) var pausedUntil: Date?
     @Published var isPaused: Bool {
         didSet {
-            defaults.set(isPaused, forKey: Keys.paused)
-            if !isPaused {
+            guard !isUpdatingPauseState else { return }
+            if isPaused {
+                pausedUntil = nil
+                defaults.set(true, forKey: Keys.paused)
+                defaults.removeObject(forKey: Keys.pausedUntil)
+                cancelPauseTimer()
+            } else {
+                pausedUntil = nil
+                defaults.set(false, forKey: Keys.paused)
+                defaults.removeObject(forKey: Keys.pausedUntil)
+                cancelPauseTimer()
                 lastChangeCount = pasteboard.changeCount
             }
         }
@@ -66,6 +78,7 @@ final class ClipboardLibrary: ObservableObject {
     private enum Keys {
         static let history = LegacyHistoryMigrator.legacyHistoryKey
         static let paused = "modaPaste.paused"
+        static let pausedUntil = "modaPaste.pausedUntil"
         static let persistsHistory = "modaPaste.persistsHistory"
         static let capacity = "modaPaste.capacity"
         static let filterSensitiveContent = "modaPaste.filterSensitiveContent"
@@ -83,14 +96,22 @@ final class ClipboardLibrary: ObservableObject {
     let sessionStore: HistoryStore
     let ingestWorker: ClipboardIngestWorker
     let thumbnailCache: ThumbnailCache
+    let appIconCache: AppIconCache
 
     var activeStore: HistoryStore {
         persistsHistory ? store : sessionStore
     }
 
+    var currentLastChangeCount: Int {
+        lastChangeCount
+    }
+
     private let defaults: UserDefaults
     private let pasteboard: NSPasteboard
+    private let now: () -> Date
     private var poller: Timer?
+    private var pauseTimer: Timer?
+    private var isUpdatingPauseState = false
     private var lastChangeCount: Int
     private var libraryVersion: Int = 0
     private var cachedSearchKey: SearchCacheKey?
@@ -100,21 +121,43 @@ final class ClipboardLibrary: ObservableObject {
         defaults: UserDefaults = .standard,
         store: HistoryStore? = nil,
         sessionStore: HistoryStore? = nil,
-        pasteboard: NSPasteboard = .general
+        pasteboard: NSPasteboard = .general,
+        now: @escaping () -> Date = Date.init
     ) {
         self.defaults = defaults
         self.store = store ?? HistoryStore.defaultStore()
         self.sessionStore = sessionStore ?? HistoryStore.makeSessionStore()
         self.ingestWorker = ClipboardIngestWorker(store: self.store)
         self.thumbnailCache = ThumbnailCache()
+        self.appIconCache = AppIconCache()
         self.pasteboard = pasteboard
+        self.now = now
         self.lastChangeCount = pasteboard.changeCount
 
-        isPaused = defaults.bool(forKey: Keys.paused)
+        let storedPaused = defaults.bool(forKey: Keys.paused)
+        let storedUntil = (defaults.object(forKey: Keys.pausedUntil) as? TimeInterval)
+            .map(Date.init(timeIntervalSince1970:))
+        if storedPaused, let storedUntil, storedUntil <= now() {
+            isUpdatingPauseState = true
+            isPaused = false
+            pausedUntil = nil
+            isUpdatingPauseState = false
+            defaults.set(false, forKey: Keys.paused)
+            defaults.removeObject(forKey: Keys.pausedUntil)
+        } else {
+            isUpdatingPauseState = true
+            isPaused = storedPaused
+            pausedUntil = storedPaused ? storedUntil : nil
+            isUpdatingPauseState = false
+        }
         persistsHistory = defaults.object(forKey: Keys.persistsHistory) as? Bool ?? true
         capacity = min(max(defaults.object(forKey: Keys.capacity) as? Int ?? 200, 20), 500)
         filterSensitiveContent = defaults.object(forKey: Keys.filterSensitiveContent) as? Bool ?? true
         ignoredBundleIDs = Self.normalizeBundleIDs(defaults.stringArray(forKey: Keys.ignoredBundleIDs) ?? [])
+
+        if let deadline = pausedUntil {
+            schedulePauseTimer(until: deadline)
+        }
 
         if persistsHistory {
             LegacyHistoryMigrator.migrateIfNeeded(from: defaults, into: self.store)
@@ -141,6 +184,56 @@ final class ClipboardLibrary: ObservableObject {
     func stop() {
         poller?.invalidate()
         poller = nil
+        cancelPauseTimer()
+    }
+
+    func pause(for duration: TimeInterval) {
+        let deadline = now().addingTimeInterval(max(1, duration))
+        isUpdatingPauseState = true
+        pausedUntil = deadline
+        isPaused = true
+        isUpdatingPauseState = false
+        defaults.set(true, forKey: Keys.paused)
+        defaults.set(deadline.timeIntervalSince1970, forKey: Keys.pausedUntil)
+        schedulePauseTimer(until: deadline)
+    }
+
+    func resumeRecording() {
+        isPaused = false
+    }
+
+    @discardableResult
+    func checkTimedPauseExpiration() -> Bool {
+        guard isPaused, let deadline = pausedUntil, now() >= deadline else {
+            return false
+        }
+        resumeRecording()
+        return true
+    }
+
+    func remainingPauseMinutes(at date: Date? = nil) -> Int? {
+        guard isPaused, let deadline = pausedUntil else { return nil }
+        let remaining = deadline.timeIntervalSince(date ?? now())
+        guard remaining > 0 else { return 0 }
+        return max(1, Int(ceil(remaining / 60)))
+    }
+
+    private func schedulePauseTimer(until deadline: Date) {
+        cancelPauseTimer()
+        let interval = max(0.05, deadline.timeIntervalSince(now()))
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.checkTimedPauseExpiration()
+            }
+        }
+        timer.tolerance = min(1.0, interval * 0.05)
+        RunLoop.main.add(timer, forMode: .common)
+        pauseTimer = timer
+    }
+
+    private func cancelPauseTimer() {
+        pauseTimer?.invalidate()
+        pauseTimer = nil
     }
 
     func cleanupSessionStorage() {
@@ -279,6 +372,7 @@ final class ClipboardLibrary: ObservableObject {
     }
 
     func pollOnce() {
+        _ = checkTimedPauseExpiration()
         guard !isPaused, pasteboard.changeCount != lastChangeCount else { return }
         lastChangeCount = pasteboard.changeCount
         guard let payload = PasteboardReader.readPayload(
@@ -397,6 +491,8 @@ final class ClipboardLibrary: ObservableObject {
         case .text: item.kind == .text
         case .links: item.kind == .link
         case .images: item.kind == .image
+        case .files: item.kind == .file
+        case .colors: item.kind == .color
         }
     }
 
