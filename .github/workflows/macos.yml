@@ -23,7 +23,7 @@ jobs:
       infra_ref: 31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
 
   release:
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'ModaInnovation/modapaste' && vars.MODAPASTE_LOCAL_SIGNING != 'true'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository_id == '1502809902'
     permissions:
       contents: write
       actions: read
@@ -32,7 +32,9 @@ jobs:
       build_mode: swiftpm
       keychain_base64_secret: MODAPASTE_KEYCHAIN_BASE64
       keychain_password_secret: MODAPASTE_KEYCHAIN_PASSWORD
-      signing_cert_sha256_secret: MODAPASTE_SIGNING_CERT_SHA256
+      sparkle_private_key_secret: SPARKLE_PRIVATE_KEY
+      signing_cert_sha256: '23:DC:B9:90:50:BF:10:DC:FB:6B:7E:0B:ED:64:41:15:18:7B:8E:05:3C:D6:95:FE:3A:AC:54:10:BF:4C:E8:87'
+      require_signing_cert_sha256: true
       infra_ref: 31deafef323ca59a3fe7a2a2fd3a37ceb20000a9
     secrets: inherit
 
