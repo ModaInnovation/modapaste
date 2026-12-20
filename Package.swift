@@ -6,7 +6,7 @@ let package = Package(
     defaultLocalization: "en",
     platforms: [.macOS(.v15)],
     dependencies: [
-        .package(url: "https://github.com/ModaInnovation/ModaKit.git", exact: "0.4.0"),
+        .package(url: "https://github.com/ModaInnovation/ModaKit.git", exact: "0.4.1"),
     ],
     targets: [
         .executableTarget(
