@@ -3,6 +3,7 @@ import Foundation
 struct LegacyMigrationResult: Equatable, Sendable {
     let migratedCount: Int
     let skippedCount: Int
+    let failedCount: Int
     let didRemoveLegacyKey: Bool
 }
 
@@ -24,28 +25,39 @@ enum LegacyHistoryMigrator {
         from defaults: UserDefaults,
         into store: HistoryStore
     ) -> LegacyMigrationResult {
+        guard !store.isInMemory else {
+            return LegacyMigrationResult(migratedCount: 0, skippedCount: 0, failedCount: 0, didRemoveLegacyKey: false)
+        }
+
         guard let data = defaults.data(forKey: legacyHistoryKey) else {
-            return LegacyMigrationResult(migratedCount: 0, skippedCount: 0, didRemoveLegacyKey: false)
+            return LegacyMigrationResult(migratedCount: 0, skippedCount: 0, failedCount: 0, didRemoveLegacyKey: false)
         }
 
         let decoder = JSONDecoder()
         guard let legacyItems = try? decoder.decode([LegacyPasteItem].self, from: data) else {
-            return LegacyMigrationResult(migratedCount: 0, skippedCount: 0, didRemoveLegacyKey: false)
+            return LegacyMigrationResult(migratedCount: 0, skippedCount: 0, failedCount: 0, didRemoveLegacyKey: false)
         }
 
         var migratedCount = 0
         var skippedCount = 0
+        var failedCount = 0
+        var imageAttemptedCount = 0
+        var imageSucceededCount = 0
 
         for legacy in legacyItems {
             let kind = ClipboardKind(rawValue: legacy.kind) ?? .text
             if kind == .image {
-                guard let rawImage = legacy.imageData,
-                      let artifacts = ClipboardIngestWorker.processAndStoreImage(
-                          rawData: rawImage,
-                          isPNG: isPNGHeader(rawImage),
-                          into: store
-                      ) else {
+                guard let rawImage = legacy.imageData, !rawImage.isEmpty else {
                     skippedCount += 1
+                    continue
+                }
+                imageAttemptedCount += 1
+                guard let artifacts = ClipboardIngestWorker.processAndStoreImage(
+                    rawData: rawImage,
+                    isPNG: isPNGHeader(rawImage),
+                    into: store
+                ) else {
+                    failedCount += 1
                     continue
                 }
                 let item = PasteItem(
@@ -63,8 +75,13 @@ enum LegacyHistoryMigrator {
                     createdAt: legacy.createdAt,
                     lastUsedAt: legacy.createdAt
                 )
-                store.upsert(item)
-                migratedCount += 1
+                switch store.upsertVerified(item) {
+                case .success:
+                    migratedCount += 1
+                    imageSucceededCount += 1
+                case .failure:
+                    failedCount += 1
+                }
             } else {
                 guard !legacy.text.isEmpty else {
                     skippedCount += 1
@@ -82,15 +99,30 @@ enum LegacyHistoryMigrator {
                     createdAt: legacy.createdAt,
                     lastUsedAt: legacy.createdAt
                 )
-                store.upsert(item)
-                migratedCount += 1
+                switch store.upsertVerified(item) {
+                case .success:
+                    migratedCount += 1
+                case .failure:
+                    failedCount += 1
+                }
             }
+        }
+
+        let allImagesFailed = imageAttemptedCount > 0 && imageSucceededCount == 0
+        guard failedCount == 0, !allImagesFailed else {
+            return LegacyMigrationResult(
+                migratedCount: migratedCount,
+                skippedCount: skippedCount,
+                failedCount: failedCount,
+                didRemoveLegacyKey: false
+            )
         }
 
         defaults.removeObject(forKey: legacyHistoryKey)
         return LegacyMigrationResult(
             migratedCount: migratedCount,
             skippedCount: skippedCount,
+            failedCount: failedCount,
             didRemoveLegacyKey: true
         )
     }

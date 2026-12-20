@@ -38,15 +38,34 @@ enum PasteboardReader {
             return nil
         }
 
-        let sourceApp = frontmostApp?.localizedName
-            ?? sourceBundleID.map(PrivacyPolicy.displayName(forBundleID:))
+        let sourceApp = resolveSourceAppName(
+            sourceBundleID: sourceBundleID,
+            frontmostApp: frontmostApp
+        )
 
-        // Priority 1: Finder file URLs.
         let fileURLs = pasteboard.readObjects(
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]
         ) as? [URL]
+        let pngData = pasteboard.data(forType: .png)
+
+        // Priority 1: Finder file URLs (unless a single non-Finder temp/image URL accompanies valid PNG data).
         if let fileURLs, !fileURLs.isEmpty {
+            let isFinder = sourceBundleID?.caseInsensitiveCompare("com.apple.finder") == .orderedSame
+            if !isFinder,
+               fileURLs.count == 1,
+               let pngData,
+               !pngData.isEmpty,
+               ClipboardIngestWorker.isValidImageData(pngData),
+               (isTemporaryFileURL(fileURLs[0]) || isImageFileURL(fileURLs[0])) {
+                return CapturedPasteboardPayload(
+                    content: .image(data: pngData, isPNG: true),
+                    sourceApp: sourceApp,
+                    sourceBundleID: sourceBundleID,
+                    capturedAt: capturedAt
+                )
+            }
+
             let paths = fileURLs.map(\.path)
             return CapturedPasteboardPayload(
                 content: .files(paths),
@@ -56,8 +75,8 @@ enum PasteboardReader {
             )
         }
 
-        // Priority 2: Image data (PNG / TIFF, or fallback NSImage when no string exists).
-        if let pngData = pasteboard.data(forType: .png), !pngData.isEmpty {
+        // Priority 2: Image data (PNG / TIFF).
+        if let pngData, !pngData.isEmpty, ClipboardIngestWorker.isValidImageData(pngData) {
             return CapturedPasteboardPayload(
                 content: .image(data: pngData, isPNG: true),
                 sourceApp: sourceApp,
@@ -110,6 +129,49 @@ enum PasteboardReader {
 
         return nil
     }
+
+    static func resolveSourceAppName(
+        sourceBundleID: String?,
+        frontmostApp: NSRunningApplication?
+    ) -> String? {
+        guard let sourceBundleID, !sourceBundleID.isEmpty else {
+            return frontmostApp?.localizedName
+        }
+        if let frontmostApp,
+           let frontmostID = frontmostApp.bundleIdentifier,
+           frontmostID.caseInsensitiveCompare(sourceBundleID) == .orderedSame {
+            return frontmostApp.localizedName
+        }
+        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: sourceBundleID).first,
+           let name = running.localizedName,
+           !name.isEmpty {
+            return name
+        }
+        return PrivacyPolicy.displayName(forBundleID: sourceBundleID)
+    }
+
+    static func isTemporaryFileURL(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        let prefixes = [
+            "/var/folders/",
+            "/private/var/folders/",
+            "/tmp/",
+            "/private/tmp/",
+            FileManager.default.temporaryDirectory.standardizedFileURL.path,
+        ]
+        return prefixes.contains { prefix in
+            let normalized = prefix.hasSuffix("/") ? prefix : prefix + "/"
+            return path.hasPrefix(normalized)
+        }
+    }
+
+    static func isImageFileURL(_ url: URL) -> Bool {
+        let ext = url.pathExtension
+        guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else {
+            return false
+        }
+        return type.conforms(to: .image)
+    }
 }
 
 struct ProcessedImageArtifacts: Sendable {
@@ -129,7 +191,8 @@ actor ClipboardIngestWorker {
         self.store = store
     }
 
-    func ingest(_ payload: CapturedPasteboardPayload) -> PasteItem? {
+    func ingest(_ payload: CapturedPasteboardPayload, into targetStore: HistoryStore? = nil) -> PasteItem? {
+        let destination = targetStore ?? store
         switch payload.content {
         case .files(let paths):
             guard !paths.isEmpty else { return nil }
@@ -151,7 +214,7 @@ actor ClipboardIngestWorker {
             guard let artifacts = Self.processAndStoreImage(
                 rawData: rawData,
                 isPNG: isPNG,
-                into: store
+                into: destination
             ) else { return nil }
             return PasteItem(
                 kind: .image,
@@ -175,7 +238,7 @@ actor ClipboardIngestWorker {
             var richBlobPath: String?
             if let richData, let richExtension, !richData.isEmpty {
                 let relativePath = "\(HistoryStore.blobsDirectoryName)/\(hash).\(richExtension)"
-                if (try? store.writeBlob(data: richData, relativePath: relativePath)) != nil {
+                if (try? destination.writeBlob(data: richData, relativePath: relativePath)) != nil {
                     richBlobPath = relativePath
                 }
             }
@@ -194,6 +257,17 @@ actor ClipboardIngestWorker {
         }
     }
 
+    static func isValidImageData(_ data: Data) -> Bool {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int else {
+            return false
+        }
+        return width > 0 && height > 0
+    }
+
     static func processAndStoreImage(
         rawData: Data,
         isPNG: Bool,
@@ -202,8 +276,9 @@ actor ClipboardIngestWorker {
         guard !rawData.isEmpty else { return nil }
         let pngData: Data
         if isPNG {
+            guard isValidImageData(rawData) else { return nil }
             pngData = rawData
-        } else if let converted = convertToPNG(data: rawData) {
+        } else if let converted = convertToPNG(data: rawData), isValidImageData(converted) {
             pngData = converted
         } else {
             return nil

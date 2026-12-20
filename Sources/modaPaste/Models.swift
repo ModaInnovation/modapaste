@@ -246,39 +246,62 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         return lhs.id.uuidString < rhs.id.uuidString
     }
 
+    @discardableResult
     func write(
         to pasteboard: NSPasteboard,
         blobURLResolver: ((String) -> URL?)? = nil,
         plainTextOnly: Bool = false
-    ) {
-        pasteboard.clearContents()
+    ) -> Bool {
         switch kind {
         case .file:
-            let urls = filePaths.map { URL(fileURLWithPath: $0) as NSURL }
-            if !urls.isEmpty {
-                pasteboard.writeObjects(urls)
-            } else if !text.isEmpty {
-                pasteboard.setString(text, forType: .string)
+            if !filePaths.isEmpty {
+                let existingURLs = filePaths
+                    .filter { FileManager.default.fileExists(atPath: $0) }
+                    .map { URL(fileURLWithPath: $0) as NSURL }
+                guard !existingURLs.isEmpty else {
+                    return false
+                }
+                pasteboard.clearContents()
+                return pasteboard.writeObjects(existingURLs)
             }
+            guard !text.isEmpty else { return false }
+            pasteboard.clearContents()
+            return pasteboard.setString(text, forType: .string)
+
         case .image:
-            if let imageBlobPath,
-               let url = blobURLResolver?(imageBlobPath),
-               let data = try? Data(contentsOf: url) {
-                pasteboard.setData(data, forType: .png)
+            guard let imageBlobPath,
+                  let url = blobURLResolver?(imageBlobPath),
+                  let data = try? Data(contentsOf: url),
+                  !data.isEmpty else {
+                return false
             }
+            pasteboard.clearContents()
+            return pasteboard.setData(data, forType: .png)
+
         case .text, .link, .color:
-            pasteboard.setString(text, forType: .string)
+            let richPayload: (Data, NSPasteboard.PasteboardType)?
             if !plainTextOnly,
                let richBlobPath,
                let url = blobURLResolver?(richBlobPath),
-               let richData = try? Data(contentsOf: url) {
+               let richData = try? Data(contentsOf: url),
+               !richData.isEmpty {
                 let ext = url.pathExtension.lowercased()
                 if ext == "rtf" {
-                    pasteboard.setData(richData, forType: .rtf)
+                    richPayload = (richData, .rtf)
                 } else if ext == "html" {
-                    pasteboard.setData(richData, forType: .html)
+                    richPayload = (richData, .html)
+                } else {
+                    richPayload = nil
                 }
+            } else {
+                richPayload = nil
             }
+            pasteboard.clearContents()
+            let ok = pasteboard.setString(text, forType: .string)
+            if let (data, type) = richPayload {
+                pasteboard.setData(data, forType: type)
+            }
+            return ok
         }
     }
 }

@@ -15,6 +15,7 @@ final class HistoryStore: @unchecked Sendable {
     let thumbsDirectoryURL: URL
     let databaseURL: URL?
     let isInMemory: Bool
+    let isEphemeralDirectory: Bool
 
     private let lock = OSAllocatedUnfairLock()
     private var db: OpaquePointer?
@@ -27,23 +28,42 @@ final class HistoryStore: @unchecked Sendable {
 
     static func defaultStore() -> HistoryStore {
         let url = defaultBaseDirectoryURL()
-        do {
-            return try HistoryStore(directoryURL: url, inMemory: false)
-        } catch {
-            // Fallback to in-memory store if Application Support is unavailable in restricted contexts.
-            return try! HistoryStore(
-                directoryURL: FileManager.default.temporaryDirectory
-                    .appendingPathComponent("modapaste-fallback-\(UUID().uuidString)", isDirectory: true),
-                inMemory: true
-            )
+        if let store = try? HistoryStore(directoryURL: url, inMemory: false) {
+            return store
         }
+        let fallbackURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("modapaste-fallback-\(UUID().uuidString)", isDirectory: true)
+        if let store = try? HistoryStore(directoryURL: fallbackURL, inMemory: true, isEphemeralDirectory: true) {
+            return store
+        }
+        return HistoryStore(unopenedFallbackDirectory: fallbackURL)
     }
 
-    init(directoryURL: URL, inMemory: Bool = false) throws {
+    static func makeSessionStore() -> HistoryStore {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("modaPaste-session-\(UUID().uuidString)", isDirectory: true)
+        if let store = try? HistoryStore(directoryURL: url, inMemory: true, isEphemeralDirectory: true) {
+            return store
+        }
+        return HistoryStore(unopenedFallbackDirectory: url)
+    }
+
+    private init(unopenedFallbackDirectory: URL) {
+        self.baseDirectoryURL = unopenedFallbackDirectory.standardizedFileURL
+        self.blobsDirectoryURL = self.baseDirectoryURL.appendingPathComponent(Self.blobsDirectoryName, isDirectory: true)
+        self.thumbsDirectoryURL = self.baseDirectoryURL.appendingPathComponent(Self.thumbsDirectoryName, isDirectory: true)
+        self.databaseURL = nil
+        self.isInMemory = true
+        self.isEphemeralDirectory = true
+        self.db = nil
+    }
+
+    init(directoryURL: URL, inMemory: Bool = false, isEphemeralDirectory: Bool = false) throws {
         self.baseDirectoryURL = directoryURL.standardizedFileURL
         self.blobsDirectoryURL = self.baseDirectoryURL.appendingPathComponent(Self.blobsDirectoryName, isDirectory: true)
         self.thumbsDirectoryURL = self.baseDirectoryURL.appendingPathComponent(Self.thumbsDirectoryName, isDirectory: true)
         self.isInMemory = inMemory
+        self.isEphemeralDirectory = isEphemeralDirectory
         self.databaseURL = inMemory ? nil : self.baseDirectoryURL.appendingPathComponent(Self.databaseFileName)
 
         try Self.ensurePrivateDirectory(self.baseDirectoryURL)
@@ -73,6 +93,9 @@ final class HistoryStore: @unchecked Sendable {
 
     deinit {
         close()
+        if isEphemeralDirectory {
+            try? FileManager.default.removeItem(at: baseDirectoryURL)
+        }
     }
 
     func close() {
@@ -81,6 +104,13 @@ final class HistoryStore: @unchecked Sendable {
                 sqlite3_close(db)
                 self.db = nil
             }
+        }
+    }
+
+    func destroyEphemeralDirectory() {
+        guard isEphemeralDirectory else { return }
+        lock.withLock {
+            try? FileManager.default.removeItem(at: baseDirectoryURL)
         }
     }
 
@@ -96,7 +126,7 @@ final class HistoryStore: @unchecked Sendable {
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
     }
 
-    // MARK: - Blob Paths & Disk IO
+    // MARK: - Blob Paths & Coordinated Disk IO
 
     func blobURL(for relativePath: String) -> URL? {
         let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -111,11 +141,39 @@ final class HistoryStore: @unchecked Sendable {
         guard let targetURL = blobURL(for: relativePath) else {
             throw HistoryStoreError.invalidBlobPath(relativePath)
         }
-        let parent = targetURL.deletingLastPathComponent()
-        try Self.ensurePrivateDirectory(parent)
-        if !FileManager.default.fileExists(atPath: targetURL.path) {
-            try data.write(to: targetURL, options: [.atomic])
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
+        try lock.withLock {
+            let parent = targetURL.deletingLastPathComponent()
+            try Self.ensurePrivateDirectory(parent)
+            if !FileManager.default.fileExists(atPath: targetURL.path) {
+                try data.write(to: targetURL, options: [.atomic])
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
+            }
+        }
+    }
+
+    func readBlob(relativePath: String) -> Data? {
+        guard let targetURL = blobURL(for: relativePath) else { return nil }
+        return lock.withLock {
+            try? Data(contentsOf: targetURL)
+        }
+    }
+
+    func copyBlobs(relativePaths: [String], to destination: HistoryStore) {
+        guard destination !== self else { return }
+        for rel in relativePaths {
+            if let data = readBlob(relativePath: rel) {
+                try? destination.writeBlob(data: data, relativePath: rel)
+            }
+        }
+    }
+
+    func deleteUnreferencedBlobs(relativePaths: [String], keeping stillReferenced: Set<String> = []) {
+        lock.withLock {
+            var protected = stillReferenced
+            if let db {
+                protected.formUnion(allReferencedBlobPathsLocked(db: db))
+            }
+            deleteBlobFilesLocked(relativePaths: relativePaths.filter { !protected.contains($0) })
         }
     }
 
@@ -179,7 +237,8 @@ final class HistoryStore: @unchecked Sendable {
             }
 
             let matchExpr = trimmed.isEmpty ? nil : Self.ftsMatchExpression(for: trimmed)
-            let likePattern = trimmed.isEmpty ? nil : "%\(Self.escapeLike(trimmed))%"
+            let cleanedForLike = Self.stripControlCharacters(trimmed)
+            let likePattern = cleanedForLike.isEmpty ? nil : "%\(Self.escapeLike(cleanedForLike))%"
 
             if let matchExpr, let likePattern {
                 clauses.append("""
@@ -245,12 +304,17 @@ final class HistoryStore: @unchecked Sendable {
         }
     }
 
-    @discardableResult
-    func upsert(_ item: PasteItem) -> PasteItem {
+    func upsertVerified(_ item: PasteItem) -> Result<PasteItem, HistoryStoreError> {
         lock.withLock {
-            guard let db else { return item }
-            var result = item
-            exec(db: db, sql: "BEGIN IMMEDIATE;")
+            guard let db else {
+                return .failure(.databaseUnavailable)
+            }
+            if case .failure(let error) = execChecked(db: db, sql: "BEGIN IMMEDIATE;") {
+                return .failure(error)
+            }
+
+            let target: PasteItem
+            let writeOK: Bool
             if let existing = fetchByContentHash(db: db, contentHash: item.contentHash) {
                 var merged = existing
                 merged.lastUsedAt = max(existing.lastUsedAt, item.lastUsedAt)
@@ -267,23 +331,35 @@ final class HistoryStore: @unchecked Sendable {
                 merged.isPinned = existing.isPinned || item.isPinned
                 merged.text = item.text
                 merged.kind = item.kind
-                if updateItem(db: db, item: merged) {
-                    replaceFTS(db: db, item: merged)
-                    exec(db: db, sql: "COMMIT;")
-                    result = merged
-                } else {
-                    exec(db: db, sql: "ROLLBACK;")
-                }
+                target = merged
+                writeOK = updateItem(db: db, item: merged)
             } else {
-                if insertItem(db: db, item: item) {
-                    replaceFTS(db: db, item: item)
-                    exec(db: db, sql: "COMMIT;")
-                    result = item
-                } else {
-                    exec(db: db, sql: "ROLLBACK;")
-                }
+                target = item
+                writeOK = insertItem(db: db, item: item)
             }
-            return result
+
+            guard writeOK, replaceFTS(db: db, item: target) else {
+                let code = sqlite3_errcode(db)
+                let message = String(cString: sqlite3_errmsg(db))
+                _ = execChecked(db: db, sql: "ROLLBACK;")
+                return .failure(.transactionFailed(code: code, message: message))
+            }
+
+            if case .failure(let error) = execChecked(db: db, sql: "COMMIT;") {
+                _ = execChecked(db: db, sql: "ROLLBACK;")
+                return .failure(error)
+            }
+            return .success(target)
+        }
+    }
+
+    @discardableResult
+    func upsert(_ item: PasteItem) -> PasteItem {
+        switch upsertVerified(item) {
+        case .success(let stored):
+            return stored
+        case .failure:
+            return item
         }
     }
 
@@ -317,56 +393,66 @@ final class HistoryStore: @unchecked Sendable {
 
     @discardableResult
     func remove(id: UUID) -> [String] {
-        let removedBlobs: [String] = lock.withLock {
+        lock.withLock {
             guard let db else { return [] }
             let candidates = blobPaths(db: db, whereSQL: "WHERE id = ?", bind: { stmt in
                 sqlite3_bind_text(stmt, 1, id.uuidString, -1, sqliteTransient)
             })
-            exec(db: db, sql: "BEGIN IMMEDIATE;")
-            deleteByID(db: db, id: id)
-            exec(db: db, sql: "COMMIT;")
-            let referenced = allReferencedBlobPaths(db: db)
-            return candidates.filter { !referenced.contains($0) }
+            guard case .success = execChecked(db: db, sql: "BEGIN IMMEDIATE;") else { return [] }
+            guard deleteByID(db: db, id: id),
+                  case .success = execChecked(db: db, sql: "COMMIT;") else {
+                _ = execChecked(db: db, sql: "ROLLBACK;")
+                return []
+            }
+            let referenced = allReferencedBlobPathsLocked(db: db)
+            let toDelete = candidates.filter { !referenced.contains($0) }
+            deleteBlobFilesLocked(relativePaths: toDelete)
+            return toDelete
         }
-        deleteBlobFiles(relativePaths: removedBlobs)
-        return removedBlobs
     }
 
     @discardableResult
     func clearUnpinned() -> [String] {
-        let removedBlobs: [String] = lock.withLock {
+        lock.withLock {
             guard let db else { return [] }
             let candidates = blobPaths(db: db, whereSQL: "WHERE is_pinned = 0", bind: nil)
-            exec(db: db, sql: "BEGIN IMMEDIATE;")
-            exec(db: db, sql: "DELETE FROM items_fts WHERE id IN (SELECT id FROM items WHERE is_pinned = 0);")
-            exec(db: db, sql: "DELETE FROM items WHERE is_pinned = 0;")
-            exec(db: db, sql: "COMMIT;")
-            let referenced = allReferencedBlobPaths(db: db)
-            return candidates.filter { !referenced.contains($0) }
+            guard case .success = execChecked(db: db, sql: "BEGIN IMMEDIATE;") else { return [] }
+            guard case .success = execChecked(db: db, sql: "DELETE FROM items_fts WHERE id IN (SELECT id FROM items WHERE is_pinned = 0);"),
+                  case .success = execChecked(db: db, sql: "DELETE FROM items WHERE is_pinned = 0;"),
+                  case .success = execChecked(db: db, sql: "COMMIT;") else {
+                _ = execChecked(db: db, sql: "ROLLBACK;")
+                return []
+            }
+            let referenced = allReferencedBlobPathsLocked(db: db)
+            let toDelete = candidates.filter { !referenced.contains($0) }
+            deleteBlobFilesLocked(relativePaths: toDelete)
+            return toDelete
         }
-        deleteBlobFiles(relativePaths: removedBlobs)
-        return removedBlobs
     }
 
     @discardableResult
     func clearAll() -> [String] {
-        let removedBlobs: [String] = lock.withLock {
+        lock.withLock {
             guard let db else { return [] }
-            let candidates = Array(allReferencedBlobPaths(db: db))
-            exec(db: db, sql: "BEGIN IMMEDIATE;")
-            exec(db: db, sql: "DELETE FROM items_fts;")
-            exec(db: db, sql: "DELETE FROM items;")
-            exec(db: db, sql: "COMMIT;")
-            return candidates
+            let candidates = Array(allReferencedBlobPathsLocked(db: db))
+            guard case .success = execChecked(db: db, sql: "BEGIN IMMEDIATE;") else { return [] }
+            guard case .success = execChecked(db: db, sql: "DELETE FROM items_fts;"),
+                  case .success = execChecked(db: db, sql: "DELETE FROM items;"),
+                  case .success = execChecked(db: db, sql: "COMMIT;") else {
+                _ = execChecked(db: db, sql: "ROLLBACK;")
+                return []
+            }
+            let referenced = allReferencedBlobPathsLocked(db: db)
+            let toDelete = candidates.filter { !referenced.contains($0) }
+            deleteBlobFilesLocked(relativePaths: toDelete)
+            _ = cleanupOrphanedBlobsLocked(db: db)
+            return toDelete
         }
-        deleteBlobFiles(relativePaths: removedBlobs)
-        cleanupOrphanedBlobs()
-        return removedBlobs
     }
 
     @discardableResult
     func trim(capacity: Int) -> [String] {
-        let removedBlobs: [String] = lock.withLock {
+        lock.withLock {
             guard let db else { return [] }
             let pinnedCount = countRows(db: db, whereSQL: "WHERE is_pinned = 1")
             let totalCount = countRows(db: db, whereSQL: "")
@@ -399,40 +485,62 @@ final class HistoryStore: @unchecked Sendable {
             }
             guard !idsToDelete.isEmpty else { return [] }
 
-            exec(db: db, sql: "BEGIN IMMEDIATE;")
+            guard case .success = execChecked(db: db, sql: "BEGIN IMMEDIATE;") else { return [] }
+            var allDeleted = true
             for rawID in idsToDelete {
-                deleteByRawID(db: db, rawID: rawID)
-            }
-            exec(db: db, sql: "COMMIT;")
-
-            let referenced = allReferencedBlobPaths(db: db)
-            return candidateBlobs.filter { !referenced.contains($0) }
-        }
-        deleteBlobFiles(relativePaths: removedBlobs)
-        return removedBlobs
-    }
-
-    func replaceAll(with items: [PasteItem]) {
-        lock.withLock {
-            guard let db else { return }
-            exec(db: db, sql: "BEGIN IMMEDIATE;")
-            exec(db: db, sql: "DELETE FROM items_fts;")
-            exec(db: db, sql: "DELETE FROM items;")
-            for item in items {
-                if insertItem(db: db, item: item) {
-                    replaceFTS(db: db, item: item)
+                if !deleteByRawID(db: db, rawID: rawID) {
+                    allDeleted = false
+                    break
                 }
             }
-            exec(db: db, sql: "COMMIT;")
+            guard allDeleted, case .success = execChecked(db: db, sql: "COMMIT;") else {
+                _ = execChecked(db: db, sql: "ROLLBACK;")
+                return []
+            }
+
+            let referenced = allReferencedBlobPathsLocked(db: db)
+            let toDelete = candidateBlobs.filter { !referenced.contains($0) }
+            deleteBlobFilesLocked(relativePaths: toDelete)
+            return toDelete
+        }
+    }
+
+    @discardableResult
+    func replaceAll(with items: [PasteItem]) -> Bool {
+        lock.withLock {
+            guard let db else { return false }
+            guard case .success = execChecked(db: db, sql: "BEGIN IMMEDIATE;") else { return false }
+            guard case .success = execChecked(db: db, sql: "DELETE FROM items_fts;"),
+                  case .success = execChecked(db: db, sql: "DELETE FROM items;") else {
+                _ = execChecked(db: db, sql: "ROLLBACK;")
+                return false
+            }
+            for item in items {
+                guard insertItem(db: db, item: item), replaceFTS(db: db, item: item) else {
+                    _ = execChecked(db: db, sql: "ROLLBACK;")
+                    return false
+                }
+            }
+            guard case .success = execChecked(db: db, sql: "COMMIT;") else {
+                _ = execChecked(db: db, sql: "ROLLBACK;")
+                return false
+            }
+            return true
         }
     }
 
     @discardableResult
     func cleanupOrphanedBlobs() -> Int {
-        let referenced: Set<String> = lock.withLock {
-            guard let db else { return [] }
-            return allReferencedBlobPaths(db: db)
+        lock.withLock {
+            guard let db else { return 0 }
+            return cleanupOrphanedBlobsLocked(db: db)
         }
+    }
+
+    // MARK: - Private SQLite Helpers (must hold `lock`)
+
+    private func cleanupOrphanedBlobsLocked(db: OpaquePointer) -> Int {
+        let referenced = allReferencedBlobPathsLocked(db: db)
         let fm = FileManager.default
         var removedCount = 0
         for subdir in [Self.blobsDirectoryName, Self.thumbsDirectoryName] {
@@ -453,8 +561,6 @@ final class HistoryStore: @unchecked Sendable {
         }
         return removedCount
     }
-
-    // MARK: - Private SQLite Helpers
 
     private func configureAndMigrateSchema() throws {
         try lock.withLock {
@@ -493,18 +599,24 @@ final class HistoryStore: @unchecked Sendable {
                 tokenize = 'unicode61'
             );
             """
-            var errMsg: UnsafeMutablePointer<CChar>?
-            let status = sqlite3_exec(db, setupSQL, nil, nil, &errMsg)
-            if status != SQLITE_OK {
-                let message = errMsg.map { String(cString: $0) } ?? String(cString: sqlite3_errmsg(db))
-                sqlite3_free(errMsg)
-                throw HistoryStoreError.schemaFailed(code: status, message: message)
+            if case .failure(let error) = execChecked(db: db, sql: setupSQL) {
+                if case .transactionFailed(let code, let message) = error {
+                    throw HistoryStoreError.schemaFailed(code: code, message: message)
+                }
+                throw error
             }
         }
     }
 
-    private func exec(db: OpaquePointer, sql: String) {
-        sqlite3_exec(db, sql, nil, nil, nil)
+    private func execChecked(db: OpaquePointer, sql: String) -> Result<Void, HistoryStoreError> {
+        var errMsg: UnsafeMutablePointer<CChar>?
+        let status = sqlite3_exec(db, sql, nil, nil, &errMsg)
+        if status != SQLITE_OK {
+            let message = errMsg.map { String(cString: $0) } ?? String(cString: sqlite3_errmsg(db))
+            sqlite3_free(errMsg)
+            return .failure(.transactionFailed(code: status, message: message))
+        }
+        return .success(())
     }
 
     private func fetchItems(
@@ -591,47 +703,56 @@ final class HistoryStore: @unchecked Sendable {
         return sqlite3_step(stmt) == SQLITE_DONE
     }
 
-    private func replaceFTS(db: OpaquePointer, item: PasteItem) {
+    private func replaceFTS(db: OpaquePointer, item: PasteItem) -> Bool {
         let deleteSQL = "DELETE FROM items_fts WHERE id = ?;"
         var delStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, deleteSQL, -1, &delStmt, nil) == SQLITE_OK, let delStmt {
-            sqlite3_bind_text(delStmt, 1, item.id.uuidString, -1, sqliteTransient)
-            sqlite3_step(delStmt)
-            sqlite3_finalize(delStmt)
+        guard sqlite3_prepare_v2(db, deleteSQL, -1, &delStmt, nil) == SQLITE_OK, let delStmt else {
+            return false
         }
+        sqlite3_bind_text(delStmt, 1, item.id.uuidString, -1, sqliteTransient)
+        let delStatus = sqlite3_step(delStmt)
+        sqlite3_finalize(delStmt)
+        guard delStatus == SQLITE_DONE else { return false }
 
         let insertSQL = """
         INSERT INTO items_fts (id, plain_text, source_app_name, file_paths_text, color_hex)
         VALUES (?, ?, ?, ?, ?);
         """
         var insStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, insertSQL, -1, &insStmt, nil) == SQLITE_OK, let insStmt {
-            let filePathsText = item.filePaths
-                .map { URL(fileURLWithPath: $0).lastPathComponent + " " + $0 }
-                .joined(separator: " ")
-            sqlite3_bind_text(insStmt, 1, item.id.uuidString, -1, sqliteTransient)
-            sqlite3_bind_text(insStmt, 2, item.text, -1, sqliteTransient)
-            sqlite3_bind_text(insStmt, 3, item.sourceApp ?? "", -1, sqliteTransient)
-            sqlite3_bind_text(insStmt, 4, filePathsText, -1, sqliteTransient)
-            sqlite3_bind_text(insStmt, 5, item.colorHex ?? "", -1, sqliteTransient)
-            sqlite3_step(insStmt)
-            sqlite3_finalize(insStmt)
+        guard sqlite3_prepare_v2(db, insertSQL, -1, &insStmt, nil) == SQLITE_OK, let insStmt else {
+            return false
         }
+        let filePathsText = item.filePaths
+            .map { URL(fileURLWithPath: $0).lastPathComponent + " " + $0 }
+            .joined(separator: " ")
+        sqlite3_bind_text(insStmt, 1, item.id.uuidString, -1, sqliteTransient)
+        sqlite3_bind_text(insStmt, 2, Self.stripControlCharacters(item.text), -1, sqliteTransient)
+        sqlite3_bind_text(insStmt, 3, Self.stripControlCharacters(item.sourceApp ?? ""), -1, sqliteTransient)
+        sqlite3_bind_text(insStmt, 4, Self.stripControlCharacters(filePathsText), -1, sqliteTransient)
+        sqlite3_bind_text(insStmt, 5, Self.stripControlCharacters(item.colorHex ?? ""), -1, sqliteTransient)
+        let insStatus = sqlite3_step(insStmt)
+        sqlite3_finalize(insStmt)
+        return insStatus == SQLITE_DONE
     }
 
-    private func deleteByID(db: OpaquePointer, id: UUID) {
+    private func deleteByID(db: OpaquePointer, id: UUID) -> Bool {
         deleteByRawID(db: db, rawID: id.uuidString)
     }
 
-    private func deleteByRawID(db: OpaquePointer, rawID: String) {
+    private func deleteByRawID(db: OpaquePointer, rawID: String) -> Bool {
         for sql in ["DELETE FROM items_fts WHERE id = ?;", "DELETE FROM items WHERE id = ?;"] {
             var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-                sqlite3_bind_text(stmt, 1, rawID, -1, sqliteTransient)
-                sqlite3_step(stmt)
-                sqlite3_finalize(stmt)
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                return false
+            }
+            sqlite3_bind_text(stmt, 1, rawID, -1, sqliteTransient)
+            let status = sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+            if status != SQLITE_DONE {
+                return false
             }
         }
+        return true
     }
 
     private func countRows(db: OpaquePointer, whereSQL: String) -> Int {
@@ -659,11 +780,11 @@ final class HistoryStore: @unchecked Sendable {
         return paths
     }
 
-    private func allReferencedBlobPaths(db: OpaquePointer) -> Set<String> {
+    private func allReferencedBlobPathsLocked(db: OpaquePointer) -> Set<String> {
         Set(blobPaths(db: db, whereSQL: "", bind: nil))
     }
 
-    private func deleteBlobFiles(relativePaths: [String]) {
+    private func deleteBlobFilesLocked(relativePaths: [String]) {
         let fm = FileManager.default
         for rel in relativePaths {
             if let url = blobURL(for: rel), fm.fileExists(atPath: url.path) {
@@ -771,8 +892,19 @@ final class HistoryStore: @unchecked Sendable {
         return Int(sqlite3_column_int64(stmt, col))
     }
 
+    static func stripControlCharacters(_ raw: String) -> String {
+        String(raw.unicodeScalars.filter { scalar in
+            if scalar == "\0" { return false }
+            if scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r" {
+                return true
+            }
+            return !CharacterSet.controlCharacters.contains(scalar)
+        })
+    }
+
     static func ftsMatchExpression(for raw: String) -> String? {
-        let tokens = raw
+        let cleaned = stripControlCharacters(raw)
+        let tokens = cleaned
             .split(whereSeparator: { $0.isWhitespace })
             .map { token -> String in
                 let escaped = token.replacingOccurrences(of: "\"", with: "\"\"")
@@ -792,6 +924,8 @@ final class HistoryStore: @unchecked Sendable {
 enum HistoryStoreError: LocalizedError {
     case openFailed(code: Int32, message: String)
     case schemaFailed(code: Int32, message: String)
+    case transactionFailed(code: Int32, message: String)
+    case databaseUnavailable
     case invalidBlobPath(String)
 
     var errorDescription: String? {
@@ -800,6 +934,10 @@ enum HistoryStoreError: LocalizedError {
             return "SQLite open failed (\(code)): \(message)"
         case .schemaFailed(let code, let message):
             return "SQLite schema setup failed (\(code)): \(message)"
+        case .transactionFailed(let code, let message):
+            return "SQLite transaction failed (\(code)): \(message)"
+        case .databaseUnavailable:
+            return "SQLite database unavailable"
         case .invalidBlobPath(let path):
             return "Invalid blob path: \(path)"
         }

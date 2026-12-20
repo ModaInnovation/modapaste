@@ -436,4 +436,240 @@ struct PrivacyAndClassificationTests {
         defer { library.stop() }
         #expect(library.pollerTolerance == 0.15)
     }
+
+    @MainActor
+    @Test("persistsHistory == false isolates blobs in session store and preserves in-memory image when toggled off")
+    func nonPersistentHistoryIsolatesAndPreservesSessionImages() async throws {
+        let persistentDir = makeTempDir("modapaste-persist-off")
+        let sessionDir = makeTempDir("modapaste-session-off")
+        defer {
+            try? FileManager.default.removeItem(at: persistentDir)
+            try? FileManager.default.removeItem(at: sessionDir)
+        }
+
+        let persistentStore = try HistoryStore(directoryURL: persistentDir, inMemory: false)
+        let sessionStore = try HistoryStore(directoryURL: sessionDir, inMemory: true, isEphemeralDirectory: true)
+        let suiteName = "modaPaste.tests.persistOff.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        let library = ClipboardLibrary(
+            defaults: defaults,
+            store: persistentStore,
+            sessionStore: sessionStore,
+            pasteboard: pb
+        )
+
+        // Start with persistsHistory == true and capture an image.
+        let png = makePNGData(width: 120, height: 80, color: .systemBlue)
+        pb.clearContents()
+        pb.setData(png, forType: .png)
+        let imageItem = try #require(await library.captureFromPasteboard(pb, frontmostApp: nil))
+        let imgRel = try #require(imageItem.imageBlobPath)
+        #expect(FileManager.default.fileExists(atPath: persistentStore.blobURL(for: imgRel)!.path))
+
+        // Switch persistsHistory -> false: persistent DB/blobs cleared, session blob migrated & still readable.
+        library.persistsHistory = false
+        #expect(persistentStore.loadAll().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: persistentStore.blobURL(for: imgRel)!.path))
+        #expect(FileManager.default.fileExists(atPath: sessionStore.blobURL(for: imgRel)!.path))
+
+        pb.clearContents()
+        #expect(library.copy(imageItem))
+        #expect(pb.data(forType: .png) != nil)
+        let loadedThumb = await library.thumbnailCache.loadThumbnail(for: imageItem, store: library.activeStore)
+        #expect(loadedThumb != nil)
+
+        // Capturing a new image while persistsHistory == false must NEVER write into persistentDir.
+        let png2 = makePNGData(width: 100, height: 60, color: .systemGreen)
+        pb.clearContents()
+        pb.setData(png2, forType: .png)
+        let imageItem2 = try #require(await library.captureFromPasteboard(pb, frontmostApp: nil))
+        let imgRel2 = try #require(imageItem2.imageBlobPath)
+        #expect(!FileManager.default.fileExists(atPath: persistentStore.blobURL(for: imgRel2)!.path))
+        #expect(FileManager.default.fileExists(atPath: sessionStore.blobURL(for: imgRel2)!.path))
+
+        // Removing item2 deletes its session blob immediately.
+        library.remove(imageItem2)
+        #expect(!FileManager.default.fileExists(atPath: sessionStore.blobURL(for: imgRel2)!.path))
+
+        // Cleanup removes ephemeral session directory.
+        library.cleanupSessionStorage()
+        #expect(!FileManager.default.fileExists(atPath: sessionDir.path))
+    }
+
+    @Test("In-memory store and failed image migration never delete legacy UserDefaults key")
+    func legacyMigrationSafetyGuards() throws {
+        struct LegacyEntry: Codable {
+            let id: UUID
+            let kind: String
+            let text: String
+            let imageData: Data?
+            let createdAt: Date
+            let isPinned: Bool
+            let sourceApp: String?
+        }
+
+        let suiteName = "modaPaste.tests.migGuard.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dir = makeTempDir("modapaste-mig-guard")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let legacy: [LegacyEntry] = [
+            LegacyEntry(id: UUID(), kind: "text", text: "keep me", imageData: nil, createdAt: .now, isPinned: false, sourceApp: "Notes"),
+        ]
+        defaults.set(try JSONEncoder().encode(legacy), forKey: LegacyHistoryMigrator.legacyHistoryKey)
+
+        // :memory: store must refuse migration and keep legacy key intact.
+        let memStore = try HistoryStore(directoryURL: dir, inMemory: true)
+        let memResult = LegacyHistoryMigrator.migrateIfNeeded(from: defaults, into: memStore)
+        #expect(memResult.migratedCount == 0)
+        #expect(!memResult.didRemoveLegacyKey)
+        #expect(defaults.data(forKey: LegacyHistoryMigrator.legacyHistoryKey) != nil)
+
+        // Corrupt image bytes must fail migration and keep legacy key intact.
+        let diskStore = try HistoryStore(directoryURL: dir.appendingPathComponent("disk", isDirectory: true), inMemory: false)
+        let corruptLegacy: [LegacyEntry] = [
+            LegacyEntry(id: UUID(), kind: "image", text: "", imageData: Data("corrupt-png".utf8), createdAt: .now, isPinned: false, sourceApp: "Preview"),
+        ]
+        defaults.set(try JSONEncoder().encode(corruptLegacy), forKey: LegacyHistoryMigrator.legacyHistoryKey)
+        let corruptResult = LegacyHistoryMigrator.migrateIfNeeded(from: defaults, into: diskStore)
+        #expect(corruptResult.failedCount == 1)
+        #expect(!corruptResult.didRemoveLegacyKey)
+        #expect(defaults.data(forKey: LegacyHistoryMigrator.legacyHistoryKey) != nil)
+
+        // Corrupt PNG passed directly to processAndStoreImage is rejected without writing to disk.
+        #expect(ClipboardIngestWorker.processAndStoreImage(rawData: Data("not-png".utf8), isPNG: true, into: diskStore) == nil)
+        let blobFiles = (try? FileManager.default.contentsOfDirectory(at: diskStore.blobsDirectoryURL, includingPropertiesForKeys: nil)) ?? []
+        #expect(blobFiles.isEmpty)
+    }
+
+    @MainActor
+    @Test("Resuming recording does not backfill content copied while paused")
+    func resumeDoesNotBackfillPausedCopy() async throws {
+        let dir = makeTempDir("modapaste-pause")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try HistoryStore(directoryURL: dir, inMemory: true)
+        let suiteName = "modaPaste.tests.pause.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb)
+        library.isPaused = true
+
+        // Copy secret while paused.
+        pb.clearContents()
+        pb.setString("SECRET_DURING_PAUSE", forType: .string)
+        library.pollOnce()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(library.items.isEmpty)
+
+        // Resume recording and poll: secret must NOT be backfilled!
+        library.isPaused = false
+        library.pollOnce()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(library.items.isEmpty)
+    }
+
+    @MainActor
+    @Test("Temp file-url with valid PNG captures as image, Finder source stays file, and multi-item concealed blocks")
+    func tempFileURLImageVsFinderAndMultiItemPrivacy() async throws {
+        let dir = makeTempDir("modapaste-tempimg")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try HistoryStore(directoryURL: dir, inMemory: false)
+        let suiteName = "modaPaste.tests.tempimg.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store)
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        // Single temp-dir image URL + valid PNG from non-Finder app -> .image.
+        let tempPNG = FileManager.default.temporaryDirectory
+            .appendingPathComponent("modapaste-temp-image-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: tempPNG) }
+        let png = makePNGData(width: 90, height: 60)
+        try png.write(to: tempPNG)
+
+        pb.clearContents()
+        pb.writeObjects([tempPNG as NSURL])
+        pb.setData(png, forType: .png)
+        pb.setString("com.apple.Safari", forType: PrivacyPolicy.sourcePasteboardType)
+        let asImage = try #require(await library.captureFromPasteboard(pb, frontmostApp: nil))
+        #expect(asImage.kind == .image)
+        #expect(asImage.sourceBundleID == "com.apple.Safari")
+        #expect(asImage.sourceApp?.contains("Safari") == true)
+
+        // Same URL + PNG from Finder -> .file.
+        pb.clearContents()
+        pb.writeObjects([tempPNG as NSURL])
+        pb.setData(png, forType: .png)
+        pb.setString("com.apple.finder", forType: PrivacyPolicy.sourcePasteboardType)
+        let asFile = try #require(await library.captureFromPasteboard(pb, frontmostApp: nil))
+        #expect(asFile.kind == .file)
+
+        // Multi-item pasteboard where second item carries ConcealedType -> blocked.
+        let item1 = NSPasteboardItem()
+        item1.setString("visible", forType: .string)
+        let item2 = NSPasteboardItem()
+        item2.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        pb.clearContents()
+        pb.writeObjects([item1, item2])
+        #expect(await library.captureFromPasteboard(pb, frontmostApp: nil) == nil)
+    }
+
+    @Test("Missing image or file blobs do not clear existing pasteboard contents")
+    func missingBlobsPreserveClipboard() throws {
+        let dir = makeTempDir("modapaste-missing-blob")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try HistoryStore(directoryURL: dir, inMemory: true)
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        pb.clearContents()
+        pb.setString("KEEP_CURRENT_CLIPBOARD", forType: .string)
+
+        let missingImage = PasteItem(
+            kind: .image,
+            contentHash: String(repeating: "a", count: 64),
+            text: "",
+            imageBlobPath: "blobs/does-not-exist.png"
+        )
+        #expect(!missingImage.write(to: pb, blobURLResolver: store.blobURL(for:)))
+        #expect(pb.string(forType: .string) == "KEEP_CURRENT_CLIPBOARD")
+
+        let missingFile = PasteItem(
+            kind: .file,
+            text: "gone.pdf",
+            filePaths: [dir.appendingPathComponent("gone.pdf").path]
+        )
+        #expect(!missingFile.write(to: pb, blobURLResolver: store.blobURL(for:)))
+        #expect(pb.string(forType: .string) == "KEEP_CURRENT_CLIPBOARD")
+    }
+
+    @Test("FTS5 search strips NUL and control characters without crashing or truncating")
+    func ftsStripsNullAndControlCharacters() throws {
+        let dir = makeTempDir("modapaste-fts-nul")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try HistoryStore(directoryURL: dir, inMemory: true)
+
+        let item = PasteItem(kind: .text, text: "AlphaBetaToken")
+        store.upsert(item)
+
+        #expect(HistoryStore.ftsMatchExpression(for: "\0\0\0") == nil)
+        let hits = store.searchFTS(query: "Alpha\0Beta")
+        #expect(hits == [item.id])
+        let results = store.search(query: "Alpha\0\u{07}Beta", filter: .all)
+        #expect(results.map(\.id) == [item.id])
+    }
 }

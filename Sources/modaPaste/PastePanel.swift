@@ -285,9 +285,9 @@ private struct PasteRow: View {
                 .strokeBorder(selected ? ModaTheme.selectedBorder : .clear)
         )
         .onHover { hovered = $0 }
-        .task(id: item.thumbBlobPath ?? item.imageBlobPath ?? item.id.uuidString) {
+        .task(id: "\(library.persistsHistory)-\(item.thumbBlobPath ?? item.imageBlobPath ?? item.id.uuidString)") {
             guard item.kind == .image else { return }
-            let loaded = await library.thumbnailCache.loadThumbnail(for: item, store: library.store)
+            let loaded = await library.thumbnailCache.loadThumbnail(for: item, store: library.activeStore)
             if !Task.isCancelled { thumbnailImage = loaded }
         }
         .contextMenu {
@@ -330,6 +330,7 @@ private struct PasteRow: View {
                     Image(systemName: item.kind.symbol)
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(selected ? ModaTheme.accent : ModaTheme.quiet)
+                        .frame(width: 36, height: 36)
                         .background(ModaTheme.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }

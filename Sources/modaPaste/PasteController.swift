@@ -113,6 +113,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         library.stop()
+        library.cleanupSessionStorage()
         hotKeys.stop()
         NotificationCenter.default.removeObserver(self)
     }

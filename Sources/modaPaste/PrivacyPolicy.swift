@@ -83,7 +83,12 @@ enum PrivacyPolicy {
         filterSensitiveContent: Bool,
         customIgnoredBundleIDs: Set<String>
     ) -> Bool {
-        let types = Set((pasteboard.types ?? []).map(\.rawValue))
+        var types = Set((pasteboard.types ?? []).map(\.rawValue))
+        if let items = pasteboard.pasteboardItems {
+            for item in items {
+                types.formUnion(item.types.map(\.rawValue))
+            }
+        }
         return shouldBlock(
             pasteboardTypes: types,
             sourceBundleID: sourceBundleID,
