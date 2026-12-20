@@ -54,10 +54,20 @@ final class PastePanel: ModaFloatingPanel {
 
     @objc private func menuDidBeginTracking() {
         isTrackingMenu = true
+        dismissOnResignKey = false
+        dismissOnOutsideClick = false
     }
 
     @objc private func menuDidEndTracking() {
-        isTrackingMenu = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isTrackingMenu = false
+            self.dismissOnResignKey = true
+            self.dismissOnOutsideClick = true
+            if self.isVisible {
+                self.makeKey()
+            }
+        }
     }
 
     override func resignKey() {
@@ -85,7 +95,7 @@ final class PastePanel: ModaFloatingPanel {
     private func startKeyMonitorIfNeeded() {
         stopKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.isVisible, !self.isTrackingMenu else {
+            guard let self, self.isVisible, self.isKeyWindow, event.window === self, !self.isTrackingMenu else {
                 return event
             }
             if self.keyEventHandler?(event) == true {
@@ -566,17 +576,39 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             window.isReleasedWhenClosed = false
             window.contentView = host
             window.center()
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleOnboardingWindowWillClose(_:)),
+                name: NSWindow.willCloseNotification,
+                object: window
+            )
             onboardingWindow = window
         }
         onboardingWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    @objc private func handleOnboardingWindowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === onboardingWindow else {
+            return
+        }
+        completeOnboarding()
+    }
+
     func completeOnboarding() {
+        let window = onboardingWindow
+        onboardingWindow = nil
+        if let window {
+            NotificationCenter.default.removeObserver(
+                self,
+                name: NSWindow.willCloseNotification,
+                object: window
+            )
+        }
+        hotKeys.cancelRecording()
         OnboardingState.markCompleted(defaults: defaults)
         permissionMonitor.stopPolling()
-        onboardingWindow?.orderOut(nil)
-        onboardingWindow = nil
+        window?.orderOut(nil)
     }
 
     @objc private func checkUpdates() {
@@ -596,9 +628,44 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         library.resumeRecording()
     }
 
+    private func showCopyFailedToast() {
+        toastPresenter(
+            ToastNotificationPayload(
+                symbol: "exclamationmark.triangle.fill",
+                message: tr("复制失败，请检查内容或文件", "Copy failed. Check the item or file."),
+                tone: .warning,
+                actionTitle: nil,
+                duration: 1.8
+            ),
+            nil
+        )
+    }
+
+    private func showCopiedManualPasteToast() {
+        toastPresenter(
+            ToastNotificationPayload(
+                symbol: "doc.on.clipboard",
+                message: tr("已复制到剪贴板 · 按 ⌘V 粘贴", "Copied to clipboard · Press ⌘V to paste"),
+                tone: .info,
+                actionTitle: nil,
+                duration: 1.4
+            ),
+            nil
+        )
+    }
+
     func copyOnly(_ item: PasteItem, plainTextOnly: Bool = false) {
-        library.copy(item, plainTextOnly: plainTextOnly)
+        let copied = library.copy(item, plainTextOnly: plainTextOnly)
         closePanel()
+        guard copied else {
+            diagnostics.warning(
+                category: "paste",
+                event: "copy_failed",
+                fields: ["kind": item.kind.rawValue]
+            )
+            showCopyFailedToast()
+            return
+        }
         toastPresenter(
             ToastNotificationPayload(
                 symbol: "doc.on.clipboard.fill",
@@ -612,9 +679,10 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func copyRawString(_ string: String, message: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(string, forType: .string)
+        guard library.writeRawString(string) else {
+            showCopyFailedToast()
+            return
+        }
         toastPresenter(
             ToastNotificationPayload(
                 symbol: "doc.on.clipboard.fill",
@@ -656,7 +724,24 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         panel.canCreateDirectories = true
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let destination = panel.url else { return }
-        try? FileManager.default.copyItem(at: sourceURL, to: destination)
+        let fm = FileManager.default
+        let tempURL = destination.deletingLastPathComponent()
+            .appendingPathComponent(".modapaste-save-\(UUID().uuidString).png")
+        do {
+            try fm.copyItem(at: sourceURL, to: tempURL)
+            if fm.fileExists(atPath: destination.path) {
+                _ = try fm.replaceItemAt(destination, withItemAt: tempURL)
+            } else {
+                try fm.moveItem(at: tempURL, to: destination)
+            }
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            diagnostics.error(
+                category: "paste",
+                event: "save_image_failed",
+                fields: ["reason": error.localizedDescription]
+            )
+        }
     }
 
     func paste(_ item: PasteItem, plainTextOnly: Bool = false) {
@@ -673,8 +758,17 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         targetPID: pid_t?,
         activateTarget: @escaping () -> Bool
     ) {
-        library.copy(item, plainTextOnly: plainTextOnly)
+        let copied = library.copy(item, plainTextOnly: plainTextOnly)
         closePanel()
+        guard copied else {
+            diagnostics.warning(
+                category: "paste",
+                event: "copy_failed",
+                fields: ["kind": item.kind.rawValue]
+            )
+            showCopyFailedToast()
+            return
+        }
         guard let targetPID else { return }
         refreshPasteAccess()
         guard pasteAccess else {
@@ -705,6 +799,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
                 event: "auto_paste_activate_failed",
                 fields: ["kind": item.kind.rawValue]
             )
+            showCopiedManualPasteToast()
+            return
         }
 
         let kind = item.kind
@@ -715,16 +811,36 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             let pollInterval: UInt64 = 10_000_000
             let settleDelay: UInt64 = 20_000_000
 
+            var focused = false
             for _ in 0..<maxAttempts {
                 if Task.isCancelled { return }
                 if self.frontmostPIDProvider() == targetPID {
+                    focused = true
                     break
                 }
                 await self.sleepNanoseconds(pollInterval)
             }
             if Task.isCancelled { return }
+            guard focused else {
+                self.diagnostics.warning(
+                    category: "paste",
+                    event: "auto_paste_focus_timeout",
+                    fields: ["kind": kind.rawValue]
+                )
+                self.showCopiedManualPasteToast()
+                return
+            }
             await self.sleepNanoseconds(settleDelay)
             if Task.isCancelled { return }
+            guard self.frontmostPIDProvider() == targetPID else {
+                self.diagnostics.warning(
+                    category: "paste",
+                    event: "auto_paste_focus_lost",
+                    fields: ["kind": kind.rawValue]
+                )
+                self.showCopiedManualPasteToast()
+                return
+            }
             self.performAutoPasteCommand(kind: kind)
         }
     }

@@ -7,25 +7,33 @@ import SwiftUI
 /// Tracks actual pointer movement so keyboard-triggered scrolling does not
 /// steal selection via synthetic `onHover(true)` callbacks.
 @MainActor
-private final class PointerMovementTracker {
+final class PointerMovementTracker {
     private var lastLocation: CGPoint?
     private var monitor: Any?
     private var lastMoveTimestamp: TimeInterval = 0
+    private let nowProvider: () -> TimeInterval
+    private let mouseLocationProvider: () -> CGPoint
+
+    init(
+        nowProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        mouseLocationProvider: @escaping () -> CGPoint = { NSEvent.mouseLocation }
+    ) {
+        self.nowProvider = nowProvider
+        self.mouseLocationProvider = mouseLocationProvider
+    }
+
+    deinit {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
 
     func start() {
         guard monitor == nil else { return }
-        lastLocation = NSEvent.mouseLocation
+        lastLocation = mouseLocationProvider()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
             guard let self else { return event }
-            let current = NSEvent.mouseLocation
-            if let prev = self.lastLocation {
-                if abs(current.x - prev.x) > 1.0 || abs(current.y - prev.y) > 1.0 {
-                    self.lastLocation = current
-                    self.lastMoveTimestamp = ProcessInfo.processInfo.systemUptime
-                }
-            } else {
-                self.lastLocation = current
-            }
+            self.recordPointerLocation(self.mouseLocationProvider())
             return event
         }
     }
@@ -37,8 +45,25 @@ private final class PointerMovementTracker {
         }
     }
 
+    func recordPointerLocation(_ current: CGPoint) {
+        if let prev = lastLocation {
+            if abs(current.x - prev.x) > 1.0 || abs(current.y - prev.y) > 1.0 {
+                lastLocation = current
+                lastMoveTimestamp = nowProvider()
+            }
+        } else {
+            lastLocation = current
+        }
+    }
+
+    func suppressHover() {
+        lastMoveTimestamp = 0
+        lastLocation = mouseLocationProvider()
+    }
+
     var movedRecently: Bool {
-        (ProcessInfo.processInfo.systemUptime - lastMoveTimestamp) < 0.25
+        guard lastMoveTimestamp > 0 else { return false }
+        return (nowProvider() - lastMoveTimestamp) < 0.25
     }
 }
 
@@ -111,10 +136,12 @@ struct PastePanelView: View {
             searching = true
         }
         .onChange(of: controller.query) {
+            pointerTracker.suppressHover()
             controller.selectedID = matches.first?.id
             searching = true
         }
         .onChange(of: controller.filter) {
+            pointerTracker.suppressHover()
             controller.selectedID = matches.first?.id
             searching = true
         }
@@ -123,8 +150,13 @@ struct PastePanelView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             guard note.object is PastePanel else { return }
+            pointerTracker.start()
             searching = true
             controller.syncSelection(in: matches)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            guard note.object is PastePanel else { return }
+            pointerTracker.stop()
         }
     }
 
@@ -307,6 +339,7 @@ struct PastePanelView: View {
                     }
                     .scrollIndicators(.automatic)
                     .onChange(of: controller.lastKeyboardNavigationTick) {
+                        pointerTracker.suppressHover()
                         if let selectedID = controller.selectedID {
                             scroll.scrollTo(selectedID)
                         }
@@ -484,6 +517,7 @@ private struct PasteRow: View {
     @ViewState private var hovered = false
     @ViewState private var thumbnailImage: NSImage?
     @ViewState private var sourceIcon: NSImage?
+    @ViewState private var fileIcon: NSImage?
 
     private var pinTitle: String {
         item.isPinned ? tr("取消置顶", "Unpin") : tr("置顶", "Pin")
@@ -590,7 +624,7 @@ private struct PasteRow: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityHint(tr("双击或按回车粘贴", "Click or press Return to paste"))
+        .accessibilityHint(tr("点击或按回车粘贴", "Click or press Return to paste"))
         .task(id: "\(library.persistsHistory)-\(item.thumbBlobPath ?? item.imageBlobPath ?? item.id.uuidString)") {
             guard item.kind == .image else { return }
             let loaded = await library.thumbnailCache.loadThumbnail(for: item, store: library.activeStore)
@@ -605,8 +639,21 @@ private struct PasteRow: View {
                 sourceIcon = cached
                 return
             }
+            sourceIcon = nil
             let loaded = await library.appIconCache.loadIcon(for: bundleID)
             if !Task.isCancelled { sourceIcon = loaded }
+        }
+        .task(id: item.kind == .file ? item.filePaths.first ?? "" : "") {
+            guard item.kind == .file, item.filePaths.count == 1, let path = item.filePaths.first else {
+                fileIcon = nil
+                return
+            }
+            fileIcon = nil
+            let loaded: NSImage? = await Task.detached(priority: .utility) {
+                guard FileManager.default.fileExists(atPath: path) else { return nil }
+                return NSWorkspace.shared.icon(forFile: path)
+            }.value
+            if !Task.isCancelled { fileIcon = loaded }
         }
         .contextMenu {
             rowContextMenu
@@ -656,9 +703,8 @@ private struct PasteRow: View {
                     .resizable()
                     .scaledToFit()
                     .frame(width: 18, height: 18)
-            } else if item.filePaths.count == 1,
-                      FileManager.default.fileExists(atPath: item.filePaths[0]) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: item.filePaths[0]))
+            } else if let fileIcon {
+                Image(nsImage: fileIcon)
                     .resizable()
                     .scaledToFit()
                     .frame(width: 18, height: 18)
@@ -756,7 +802,9 @@ private struct PreviewPane: View {
 
     @ViewState private var fullImage: NSImage?
     @ViewState private var imageByteSize: Int64?
-    @ViewState private var fileSizes: [String: Int64] = [:]
+    @ViewState private var isLoadingImage = false
+    @ViewState private var fileMetadata: [String: (exists: Bool, size: Int64?)] = [:]
+    @ViewState private var fileIcons: [String: NSImage] = [:]
     @ViewState private var sourceIcon: NSImage?
 
     var body: some View {
@@ -772,30 +820,42 @@ private struct PreviewPane: View {
 
                     metadataBar(for: item)
                 }
-                .task(id: "\(item.id.uuidString)-\(item.imageBlobPath ?? "")") {
+                .task(id: "\(library.persistsHistory)-\(item.id.uuidString)-\(item.imageBlobPath ?? "")") {
                     fullImage = nil
                     imageByteSize = nil
-                    fileSizes = [:]
+                    isLoadingImage = false
+                    fileMetadata = [:]
+                    fileIcons = [:]
                     if item.kind == .image {
+                        isLoadingImage = true
                         let loaded = await library.thumbnailCache.loadFullImage(for: item, store: library.activeStore)
                         if !Task.isCancelled {
                             fullImage = loaded.image
                             imageByteSize = loaded.byteSize
+                            isLoadingImage = false
                         }
                     } else if item.kind == .file {
                         let paths = item.filePaths
-                        let sizes = await Task.detached(priority: .utility) { () -> [String: Int64] in
-                            var map: [String: Int64] = [:]
+                        let loaded = await Task.detached(priority: .utility) { () -> ([String: (exists: Bool, size: Int64?)], [String: NSImage]) in
+                            let fm = FileManager.default
+                            var meta: [String: (exists: Bool, size: Int64?)] = [:]
+                            var icons: [String: NSImage] = [:]
                             for path in paths {
-                                if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-                                   let size = (attrs[.size] as? NSNumber)?.int64Value {
-                                    map[path] = size
+                                let exists = fm.fileExists(atPath: path)
+                                var size: Int64?
+                                if exists {
+                                    if let attrs = try? fm.attributesOfItem(atPath: path) {
+                                        size = (attrs[.size] as? NSNumber)?.int64Value
+                                    }
+                                    icons[path] = NSWorkspace.shared.icon(forFile: path)
                                 }
+                                meta[path] = (exists: exists, size: size)
                             }
-                            return map
+                            return (meta, icons)
                         }.value
                         if !Task.isCancelled {
-                            fileSizes = sizes
+                            fileMetadata = loaded.0
+                            fileIcons = loaded.1
                         }
                     }
                 }
@@ -808,6 +868,7 @@ private struct PreviewPane: View {
                         sourceIcon = cached
                         return
                     }
+                    sourceIcon = nil
                     let loaded = await library.appIconCache.loadIcon(for: bundleID)
                     if !Task.isCancelled { sourceIcon = loaded }
                 }
@@ -918,9 +979,18 @@ private struct PreviewPane: View {
                         .scaledToFit()
                         .padding(8)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                } else {
+                } else if isLoadingImage {
                     ProgressView()
                         .controlSize(.small)
+                } else {
+                    VStack(spacing: 6) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.system(size: 22))
+                            .foregroundStyle(ModaTheme.textTertiary)
+                        Text(tr("无法加载图片预览", "Unable to load image preview"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(ModaTheme.textSecondary)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1018,18 +1088,24 @@ private struct PreviewPane: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(item.filePaths, id: \.self) { path in
-                    let exists = FileManager.default.fileExists(atPath: path)
+                    let meta = fileMetadata[path]
+                    let exists = meta?.exists ?? true
                     let url = URL(fileURLWithPath: path)
                     HStack(spacing: 10) {
-                        if exists {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                        if let icon = fileIcons[path] {
+                            Image(nsImage: icon)
                                 .resizable()
                                 .scaledToFit()
                                 .frame(width: 28, height: 28)
-                        } else {
+                        } else if !exists {
                             Image(systemName: "doc.questionmark")
                                 .font(.system(size: 18))
                                 .foregroundStyle(ModaTheme.warning)
+                                .frame(width: 28, height: 28)
+                        } else {
+                            Image(systemName: "doc")
+                                .font(.system(size: 18))
+                                .foregroundStyle(ModaTheme.textTertiary)
                                 .frame(width: 28, height: 28)
                         }
                         VStack(alignment: .leading, spacing: 2) {
@@ -1048,7 +1124,7 @@ private struct PreviewPane: View {
                             Text(tr("已移动", "Missing"))
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(ModaTheme.warning)
-                        } else if let size = fileSizes[path] {
+                        } else if let size = meta?.size {
                             Text(verbatim: ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
                                 .font(.system(size: 11))
                                 .foregroundStyle(ModaTheme.textSecondary)

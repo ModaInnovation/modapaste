@@ -429,6 +429,10 @@ struct OnboardingView: View {
         .onAppear {
             controller.refreshPasteAccess()
         }
+        .onDisappear {
+            controller.hotKeys.cancelRecording()
+            controller.permissionMonitor.stopPolling()
+        }
     }
 
     private var shortcutStep: some View {

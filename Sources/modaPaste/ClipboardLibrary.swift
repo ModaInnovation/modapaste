@@ -316,6 +316,20 @@ final class ClipboardLibrary: ObservableObject {
         thumbnailCache.evictAll()
     }
 
+    func syncPasteboardChangeCount() {
+        lastChangeCount = pasteboard.changeCount
+    }
+
+    @discardableResult
+    func writeRawString(_ string: String) -> Bool {
+        pasteboard.clearContents()
+        let wrote = pasteboard.setString(string, forType: .string)
+        if wrote {
+            syncPasteboardChangeCount()
+        }
+        return wrote
+    }
+
     @discardableResult
     func copy(_ item: PasteItem, plainTextOnly: Bool = false) -> Bool {
         let wrote = item.write(
@@ -324,7 +338,7 @@ final class ClipboardLibrary: ObservableObject {
             plainTextOnly: plainTextOnly
         )
         guard wrote else { return false }
-        lastChangeCount = pasteboard.changeCount
+        syncPasteboardChangeCount()
         touch(item)
         return true
     }

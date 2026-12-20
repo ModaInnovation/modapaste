@@ -425,7 +425,8 @@ struct HUDKeyboardAndFlowTests {
         }
 
         #expect(sentCount == 1)
-        #expect(polls == 3)
+        // Three poll checks + one post-settle verification check
+        #expect(polls == 4)
         // Two 10ms poll sleeps + one 20ms settle buffer
         #expect(sleepDurations.withLock { $0 } == [10_000_000, 10_000_000, 20_000_000])
     }
@@ -509,5 +510,224 @@ struct HUDKeyboardAndFlowTests {
         #expect(library.filtered(query: "report", filter: .files).count == 1)
         #expect(library.filtered(query: "", filter: .colors).count == 1)
         #expect(library.filtered(query: "515ADD", filter: .colors).count == 1)
+    }
+
+    // MARK: - Review Regression Tests
+
+    @MainActor
+    @Test("Activation failure and focus polling timeout never send Command+V")
+    func activationFailureAndFocusTimeoutAbortAutoPaste() async throws {
+        let suite = "modaPaste.tests.abort.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pbName = NSPasteboard.Name("modaPaste.tests.abort.pb.\(UUID().uuidString)")
+        let pb = NSPasteboard(name: pbName)
+        defer { pb.releaseGlobally() }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb)
+        let item = PasteItem(kind: .text, text: "Safe copy")
+        library.add(item)
+
+        var sentCount = 0
+        var toasts: [ToastNotificationPayload] = []
+
+        // Case 1: activateTarget returns false -> abort immediately with manual-paste toast
+        let failActivateController = PasteController(
+            library: library,
+            hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
+            defaults: defaults,
+            postEventPreflight: { true },
+            pasteCommandSender: {
+                sentCount += 1
+                return nil
+            },
+            toastPresenter: { payload, _ in
+                toasts.append(payload)
+            },
+            frontmostPIDProvider: { 9999 },
+            sleepNanoseconds: { _ in }
+        )
+
+        failActivateController.executePaste(item, targetPID: 9999, activateTarget: { false })
+        #expect(sentCount == 0)
+        #expect(toasts.count == 1)
+        #expect(toasts.first?.tone == .info)
+
+        // Case 2: activateTarget returns true but targetPID never becomes frontmost -> abort after timeout
+        var pollCount = 0
+        var timeoutToasts: [ToastNotificationPayload] = []
+        let timeoutController = PasteController(
+            library: library,
+            hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
+            defaults: defaults,
+            postEventPreflight: { true },
+            pasteCommandSender: {
+                sentCount += 1
+                return nil
+            },
+            toastPresenter: { payload, _ in
+                timeoutToasts.append(payload)
+            },
+            frontmostPIDProvider: {
+                pollCount += 1
+                return 1234 // never matches 5678
+            },
+            sleepNanoseconds: { _ in }
+        )
+
+        timeoutController.executePaste(item, targetPID: 5678, activateTarget: { true })
+        for _ in 0..<30 where timeoutToasts.isEmpty {
+            await Task.yield()
+        }
+        #expect(pollCount == 15)
+        #expect(sentCount == 0)
+        #expect(timeoutToasts.count == 1)
+        #expect(timeoutToasts.first?.tone == .info)
+
+        // Case 3: focus gained during poll, then lost during settleDelay -> abort before sending Command+V
+        var focusChecks = 0
+        var focusLostToasts: [ToastNotificationPayload] = []
+        let focusLostController = PasteController(
+            library: library,
+            hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
+            defaults: defaults,
+            postEventPreflight: { true },
+            pasteCommandSender: {
+                sentCount += 1
+                return nil
+            },
+            toastPresenter: { payload, _ in
+                focusLostToasts.append(payload)
+            },
+            frontmostPIDProvider: {
+                focusChecks += 1
+                return focusChecks == 1 ? 5678 : 1234
+            },
+            sleepNanoseconds: { _ in }
+        )
+
+        focusLostController.executePaste(item, targetPID: 5678, activateTarget: { true })
+        for _ in 0..<30 where focusLostToasts.isEmpty {
+            await Task.yield()
+        }
+        #expect(focusChecks == 2)
+        #expect(sentCount == 0)
+        #expect(focusLostToasts.count == 1)
+    }
+
+    @MainActor
+    @Test("Failed library.copy aborts paste and copyOnly without success toast or Command+V")
+    func failedCopyAbortsPasteAndCopyOnly() throws {
+        let suite = "modaPaste.tests.copyfail.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pbName = NSPasteboard.Name("modaPaste.tests.copyfail.pb.\(UUID().uuidString)")
+        let pb = NSPasteboard(name: pbName)
+        defer { pb.releaseGlobally() }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb)
+        let missingImage = PasteItem(kind: .image, text: "broken", imageBlobPath: "blobs/nonexistent.png")
+        library.add(missingImage)
+
+        var sentCount = 0
+        var toasts: [ToastNotificationPayload] = []
+        let controller = PasteController(
+            library: library,
+            hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
+            defaults: defaults,
+            postEventPreflight: { true },
+            pasteCommandSender: {
+                sentCount += 1
+                return nil
+            },
+            toastPresenter: { payload, _ in
+                toasts.append(payload)
+            },
+            frontmostPIDProvider: { 4242 },
+            sleepNanoseconds: { _ in }
+        )
+
+        controller.copyOnly(missingImage)
+        #expect(toasts.last?.tone == .warning)
+        #expect(sentCount == 0)
+
+        controller.executePaste(missingImage, targetPID: 4242, activateTarget: { true })
+        #expect(toasts.count == 2)
+        #expect(toasts.last?.tone == .warning)
+        #expect(sentCount == 0)
+    }
+
+    @MainActor
+    @Test("PointerMovementTracker.suppressHover suppresses hover until mouse moves again")
+    func pointerTrackerSuppressHoverResetsWindow() {
+        var now: TimeInterval = 100
+        var mouse = CGPoint(x: 10, y: 10)
+        let tracker = PointerMovementTracker(
+            nowProvider: { now },
+            mouseLocationProvider: { mouse }
+        )
+        tracker.recordPointerLocation(CGPoint(x: 10, y: 10))
+        #expect(!tracker.movedRecently)
+
+        // Genuine mouse move enables hover selection within 0.25s
+        now = 100.1
+        mouse = CGPoint(x: 30, y: 30)
+        tracker.recordPointerLocation(mouse)
+        #expect(tracker.movedRecently)
+
+        // Keyboard navigation suppresses hover immediately even 0.01s after mouse move
+        now = 100.11
+        tracker.suppressHover()
+        #expect(!tracker.movedRecently)
+
+        // Moving again re-enables hover selection
+        now = 100.12
+        mouse = CGPoint(x: 50, y: 50)
+        tracker.recordPointerLocation(mouse)
+        #expect(tracker.movedRecently)
+    }
+
+    @MainActor
+    @Test("copyRawString syncs pasteboard changeCount to prevent duplicate ingestion")
+    func copyRawStringSyncsChangeCount() throws {
+        let suite = "modaPaste.tests.rawcopy.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pbName = NSPasteboard.Name("modaPaste.tests.rawcopy.pb.\(UUID().uuidString)")
+        let pb = NSPasteboard(name: pbName)
+        defer { pb.releaseGlobally() }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb)
+        var toasts: [ToastNotificationPayload] = []
+        let controller = PasteController(
+            library: library,
+            hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
+            defaults: defaults,
+            postEventPreflight: { false },
+            toastPresenter: { payload, _ in toasts.append(payload) }
+        )
+
+        let beforeCount = pb.changeCount
+        controller.copyRawString("#515ADD", message: "Copied #515ADD")
+        #expect(pb.string(forType: .string) == "#515ADD")
+        #expect(pb.changeCount != beforeCount)
+        #expect(library.currentLastChangeCount == pb.changeCount)
+        #expect(toasts.last?.tone == .success)
+
+        // Subsequent poll must not ingest the color format string we just copied.
+        library.pollOnce()
+        #expect(library.items.isEmpty)
     }
 }
