@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import ModaAppCore
 import ModaDesign
+import ModaDiagnostics
 import ModaHotKey
 import ModaPermissions
 import ModaUpdate
@@ -15,9 +16,10 @@ final class PastePanel: NSPanel {
 
 @MainActor
 final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
-    let library = ClipboardLibrary()
+    let library: ClipboardLibrary
     let hotKeys: HotKeyCenter<PasteHotKeyAction>
     let loginItem = LoginItemController()
+    let diagnostics: DiagnosticCenter
     @Published var query = ""
     @Published var filter: PasteFilter = .all
     @Published var settingsPage: SettingsPage = .clipboard
@@ -30,32 +32,64 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     private let postEventPreflight: () -> Bool
     private let postEventRequest: () -> Bool
     private let openSettingsURL: (URL) -> Bool
+    private let pasteCommandSender: () -> String?
     private var status: NSStatusItem?
     private var panel: PastePanel?
     private var settings: ModaSettingsWindow?
     private var targetApp: NSRunningApplication?
 
     init(
+        library: ClipboardLibrary? = nil,
         hotKeys: HotKeyCenter<PasteHotKeyAction>? = nil,
+        diagnostics: DiagnosticCenter = .shared,
         postEventPreflight: @escaping () -> Bool = PostEventAccess.preflight,
         postEventRequest: @escaping () -> Bool = PostEventAccess.request,
-        openSettingsURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }
+        openSettingsURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        pasteCommandSender: @escaping () -> String? = PasteController.sendPasteCommand
     ) {
+        self.library = library ?? ClipboardLibrary()
         self.hotKeys = hotKeys ?? PasteHotKeyAction.makeCenter()
+        self.diagnostics = diagnostics
         self.postEventPreflight = postEventPreflight
         self.postEventRequest = postEventRequest
         self.openSettingsURL = openSettingsURL
+        self.pasteCommandSender = pasteCommandSender
         self.pasteAccess = postEventPreflight()
         super.init()
+        configureDiagnostics()
+    }
+
+    func diagnosticContributor() -> PasteDiagnosticContributor {
+        PasteDiagnosticContributor(
+            library: library,
+            hotKeys: hotKeys,
+            pasteAccess: pasteAccess
+        )
+    }
+
+    private func configureDiagnostics() {
+        hotKeys.onFailure = { [weak diagnostics] action, _, reason in
+            var fields: [String: String] = [
+                "reason": PasteDiagnostics.failureReasonCode(reason),
+            ]
+            if let action {
+                fields["action"] = action.rawValue
+            }
+            diagnostics?.error(category: "hotkey", event: "registration_failed", fields: fields)
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let launch = AppLaunch.current()
-        guard launch.claimInstance() else { exit(0) }
+        guard launch.claimInstance(onReopenFailure: { [weak self] error in
+            self?.diagnostics.recordError(error, category: "launch", event: "reopen_failed")
+        }) else { exit(0) }
 
+        diagnostics.info(category: "app", event: "launched")
         NSApp.setActivationPolicy(.accessory)
         makeStatusItem()
         library.start()
+        UpdateCenter.shared.onEvent = diagnostics.updateEventHandler()
         UpdateCenter.shared.start()
         hotKeys.perform = { [weak self] action in
             switch action {
@@ -196,12 +230,38 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         guard let targetApp else { return }
         refreshPasteAccess()
         guard pasteAccess else {
+            diagnostics.warning(
+                category: "paste",
+                event: "auto_paste_permission_denied",
+                fields: ["kind": item.kind.rawValue]
+            )
             _ = requestPasteAccess()
             return
         }
-        targetApp.activate(options: [])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            Self.sendPasteCommand()
+        let activated = targetApp.activate(options: [])
+        if !activated {
+            diagnostics.warning(
+                category: "paste",
+                event: "auto_paste_activate_failed",
+                fields: ["kind": item.kind.rawValue]
+            )
+        }
+        let kind = item.kind
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.performAutoPasteCommand(kind: kind)
+        }
+    }
+
+    func performAutoPasteCommand(kind: ClipboardKind) {
+        if let failureReason = pasteCommandSender() {
+            diagnostics.error(
+                category: "paste",
+                event: "auto_paste_failed",
+                fields: [
+                    "kind": kind.rawValue,
+                    "reason": failureReason,
+                ]
+            )
         }
     }
 
@@ -262,13 +322,18 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         panel.setFrame(CGRect(origin: CGPoint(x: x, y: y), size: size), display: true)
     }
 
-    private static func sendPasteCommand() {
-        guard let source = CGEventSource(stateID: .hidSystemState) else { return }
-        let keyDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true)
-        let keyUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
-        keyDown?.flags = .maskCommand
-        keyUp?.flags = .maskCommand
-        keyDown?.post(tap: .cghidEventTap)
-        keyUp?.post(tap: .cghidEventTap)
+    nonisolated private static func sendPasteCommand() -> String? {
+        guard let source = CGEventSource(stateID: .hidSystemState) else {
+            return "event_source_unavailable"
+        }
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
+            return "key_event_creation_failed"
+        }
+        keyDown.flags = .maskCommand
+        keyUp.flags = .maskCommand
+        keyDown.post(tap: .cghidEventTap)
+        keyUp.post(tap: .cghidEventTap)
+        return nil
     }
 }

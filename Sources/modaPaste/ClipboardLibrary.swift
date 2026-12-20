@@ -7,20 +7,24 @@ final class ClipboardLibrary: ObservableObject {
     @Published private(set) var items: [PasteItem] = []
     @Published var isPaused: Bool {
         didSet {
-            UserDefaults.standard.set(isPaused, forKey: Keys.paused)
+            defaults.set(isPaused, forKey: Keys.paused)
         }
     }
     @Published var persistsHistory: Bool {
         didSet {
-            UserDefaults.standard.set(persistsHistory, forKey: Keys.persistsHistory)
+            defaults.set(persistsHistory, forKey: Keys.persistsHistory)
             if persistsHistory { save() }
-            else { UserDefaults.standard.removeObject(forKey: Keys.history) }
+            else { defaults.removeObject(forKey: Keys.history) }
         }
     }
     @Published var capacity: Int {
         didSet {
-            capacity = min(max(capacity, 20), 500)
-            UserDefaults.standard.set(capacity, forKey: Keys.capacity)
+            let clamped = min(max(capacity, 20), 500)
+            if capacity != clamped {
+                capacity = clamped
+                return
+            }
+            defaults.set(capacity, forKey: Keys.capacity)
             trim()
             save()
         }
@@ -33,14 +37,16 @@ final class ClipboardLibrary: ObservableObject {
         static let capacity = "modaPaste.capacity"
     }
 
+    private let defaults: UserDefaults
     private let pasteboard = NSPasteboard.general
     private var poller: Timer?
     private var lastChangeCount = NSPasteboard.general.changeCount
 
-    init() {
-        isPaused = UserDefaults.standard.bool(forKey: Keys.paused)
-        persistsHistory = UserDefaults.standard.object(forKey: Keys.persistsHistory) as? Bool ?? true
-        capacity = UserDefaults.standard.object(forKey: Keys.capacity) as? Int ?? 200
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        isPaused = defaults.bool(forKey: Keys.paused)
+        persistsHistory = defaults.object(forKey: Keys.persistsHistory) as? Bool ?? true
+        capacity = defaults.object(forKey: Keys.capacity) as? Int ?? 200
         load()
     }
 
@@ -107,7 +113,7 @@ final class ClipboardLibrary: ObservableObject {
         add(item)
     }
 
-    private func add(_ item: PasteItem) {
+    func add(_ item: PasteItem) {
         guard !item.fingerprint.isEmpty else { return }
         if let existing = items.firstIndex(where: { $0.fingerprint == item.fingerprint }) {
             var updated = items.remove(at: existing)
@@ -144,7 +150,7 @@ final class ClipboardLibrary: ObservableObject {
     }
 
     private func load() {
-        guard persistsHistory, let data = UserDefaults.standard.data(forKey: Keys.history),
+        guard persistsHistory, let data = defaults.data(forKey: Keys.history),
               let saved = try? JSONDecoder().decode([PasteItem].self, from: data) else { return }
         items = saved
         trim()
@@ -152,7 +158,7 @@ final class ClipboardLibrary: ObservableObject {
 
     private func save() {
         guard persistsHistory, let data = try? JSONEncoder().encode(items) else { return }
-        UserDefaults.standard.set(data, forKey: Keys.history)
+        defaults.set(data, forKey: Keys.history)
     }
 
 }

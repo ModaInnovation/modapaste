@@ -1,6 +1,7 @@
 import AppKit
 import ModaAppCore
 import ModaDesign
+import ModaDiagnostics
 import ModaHotKey
 import ModaPermissions
 import ModaUpdate
@@ -74,6 +75,13 @@ struct SettingsView: View {
                     appIcon: PasteAssets.appIcon,
                     repositoryURL: URL(string: "https://github.com/ModaInnovation/modapaste")!,
                     releasesURL: URL(string: "https://github.com/ModaInnovation/modapaste/releases")!
+                )
+                ModaDiagnosticsSection(
+                    config: PasteDiagnostics.feedbackConfig,
+                    center: controller.diagnostics,
+                    extraSectionsProvider: {
+                        controller.diagnosticContributor().diagnosticSections()
+                    }
                 )
             }
         }
