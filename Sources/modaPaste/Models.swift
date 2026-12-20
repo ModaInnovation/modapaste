@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import Foundation
 import ModaAppCore
+import ModaDesign
 import ModaHotKey
 
 enum PasteHotKeyAction: String, CaseIterable, HotKeyAction {
@@ -81,8 +82,22 @@ enum PasteFilter: String, CaseIterable, Identifiable, Sendable {
     case text
     case links
     case images
+    case files
+    case colors
 
     var id: Self { self }
+
+    var symbol: String {
+        switch self {
+        case .all: "clock"
+        case .pinned: "pin"
+        case .text: ClipboardKind.text.symbol
+        case .links: ClipboardKind.link.symbol
+        case .images: ClipboardKind.image.symbol
+        case .files: ClipboardKind.file.symbol
+        case .colors: ClipboardKind.color.symbol
+        }
+    }
 
     var title: String {
         switch self {
@@ -91,7 +106,245 @@ enum PasteFilter: String, CaseIterable, Identifiable, Sendable {
         case .text: tr("文本", "Text")
         case .links: tr("链接", "Links")
         case .images: tr("图片", "Images")
+        case .files: tr("文件", "Files")
+        case .colors: tr("颜色", "Colors")
         }
+    }
+
+    func cycled(forward: Bool) -> PasteFilter {
+        let all = Self.allCases
+        guard let index = all.firstIndex(of: self) else { return .all }
+        let delta = forward ? 1 : -1
+        let nextIndex = (index + delta + all.count) % all.count
+        return all[nextIndex]
+    }
+}
+
+enum PanelPlacementPreference: String, CaseIterable, Identifiable, Sendable {
+    case center
+    case cursor
+    case menuBar
+
+    static let storageKey = "modaPaste.panelPlacement"
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .center: tr("屏幕居中", "Center of screen")
+        case .cursor: tr("跟随光标附近", "Near cursor")
+        case .menuBar: tr("锚定菜单栏", "Anchored to menu bar")
+        }
+    }
+}
+
+enum PanelInvocationSource: Equatable, Sendable {
+    case hotkey
+    case menuBar
+}
+
+enum PanelPlacementCalculator {
+    static let spotlightTopFraction: CGFloat = 0.22
+
+    static func frame(
+        size: CGSize,
+        visibleFrame: CGRect,
+        invocation: PanelInvocationSource,
+        preference: PanelPlacementPreference,
+        statusItemFrame: CGRect?,
+        cursorLocation: CGPoint,
+        padding: CGFloat = 10
+    ) -> CGRect {
+        let maxWidth = max(200, visibleFrame.width - padding * 2)
+        let maxHeight = max(200, visibleFrame.height - padding * 2)
+        let clampedSize = CGSize(
+            width: min(size.width, maxWidth),
+            height: min(size.height, maxHeight)
+        )
+
+        let effectivePreference: PanelPlacementPreference = invocation == .menuBar ? .menuBar : preference
+        switch effectivePreference {
+        case .menuBar:
+            if let statusItemFrame {
+                return ModaPanelPlacement.anchoredFrame(
+                    size: clampedSize,
+                    anchor: statusItemFrame,
+                    preferredEdge: .minY,
+                    spacing: 6,
+                    in: visibleFrame,
+                    padding: padding
+                )
+            }
+            return spotlightCenteredFrame(size: clampedSize, in: visibleFrame, padding: padding)
+        case .cursor:
+            return ModaPanelPlacement.cursorFrame(
+                size: clampedSize,
+                cursor: cursorLocation,
+                offset: CGPoint(x: 12, y: -12),
+                in: visibleFrame,
+                padding: padding
+            )
+        case .center:
+            return spotlightCenteredFrame(size: clampedSize, in: visibleFrame, padding: padding)
+        }
+    }
+
+    static func spotlightCenteredFrame(
+        size: CGSize,
+        in visibleFrame: CGRect,
+        padding: CGFloat = 10
+    ) -> CGRect {
+        let desiredTop = visibleFrame.maxY - visibleFrame.height * spotlightTopFraction
+        let desiredOriginY = desiredTop - size.height
+        let centeredOriginY = visibleFrame.midY - size.height / 2
+        let verticalOffset = desiredOriginY - centeredOriginY
+        return ModaPanelPlacement.centeredFrame(
+            size: size,
+            in: visibleFrame,
+            verticalOffset: verticalOffset,
+            padding: padding
+        )
+    }
+}
+
+enum PasteKeyAction: Equatable, Sendable {
+    case moveSelection(Int)
+    case pasteSelected(plainTextOnly: Bool)
+    case pasteIndex(Int)
+    case copySelectedOnly
+    case togglePinSelected
+    case deleteSelected
+    case cycleFilter(forward: Bool)
+    case clearQuery
+    case closePanel
+    case openSettings
+}
+
+enum PasteKeyCommandResolver {
+    static let relevantModifierMask: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+
+    static let digitKeyCodes: [UInt16: Int] = [
+        UInt16(kVK_ANSI_1): 0,
+        UInt16(kVK_ANSI_2): 1,
+        UInt16(kVK_ANSI_3): 2,
+        UInt16(kVK_ANSI_4): 3,
+        UInt16(kVK_ANSI_5): 4,
+        UInt16(kVK_ANSI_6): 5,
+        UInt16(kVK_ANSI_7): 6,
+        UInt16(kVK_ANSI_8): 7,
+        UInt16(kVK_ANSI_9): 8,
+    ]
+
+    static func resolve(
+        keyCode: UInt16,
+        modifiers rawModifiers: NSEvent.ModifierFlags,
+        hasMarkedText: Bool,
+        hasQuery: Bool,
+        itemCount: Int,
+        selectedIndex: Int?,
+        searchFieldHasTextSelection: Bool = false
+    ) -> PasteKeyAction? {
+        if hasMarkedText {
+            return nil
+        }
+
+        let modifiers = rawModifiers.intersection(relevantModifierMask)
+
+        if keyCode == UInt16(kVK_Escape), modifiers.isDisjoint(with: [.command, .option, .control]) {
+            return hasQuery ? .clearQuery : .closePanel
+        }
+
+        if keyCode == UInt16(kVK_Tab) {
+            if modifiers.isEmpty {
+                return .cycleFilter(forward: true)
+            }
+            if modifiers == [.shift] {
+                return .cycleFilter(forward: false)
+            }
+            return nil
+        }
+
+        if modifiers == [.command], keyCode == UInt16(kVK_ANSI_Comma) {
+            return .openSettings
+        }
+
+        let isUp = (keyCode == UInt16(kVK_UpArrow) && modifiers.isEmpty)
+            || (keyCode == UInt16(kVK_ANSI_P) && modifiers == [.control])
+        if isUp {
+            guard itemCount > 0 else { return nil }
+            let current = selectedIndex ?? 0
+            return .moveSelection((current - 1 + itemCount) % itemCount)
+        }
+
+        let isDown = (keyCode == UInt16(kVK_DownArrow) && modifiers.isEmpty)
+            || (keyCode == UInt16(kVK_ANSI_N) && modifiers == [.control])
+        if isDown {
+            guard itemCount > 0 else { return nil }
+            let current = selectedIndex ?? -1
+            return .moveSelection((current + 1 + itemCount) % itemCount)
+        }
+
+        if keyCode == UInt16(kVK_Return) || keyCode == UInt16(kVK_ANSI_KeypadEnter) {
+            if modifiers.isEmpty {
+                return itemCount > 0 ? .pasteSelected(plainTextOnly: false) : nil
+            }
+            if modifiers == [.shift] {
+                return itemCount > 0 ? .pasteSelected(plainTextOnly: true) : nil
+            }
+            return nil
+        }
+
+        if modifiers == [.command] {
+            if let digitIndex = digitKeyCodes[keyCode] {
+                return digitIndex < itemCount ? .pasteIndex(digitIndex) : nil
+            }
+            if keyCode == UInt16(kVK_ANSI_C) {
+                if searchFieldHasTextSelection {
+                    return nil
+                }
+                return itemCount > 0 ? .copySelectedOnly : nil
+            }
+            if keyCode == UInt16(kVK_ANSI_P) {
+                return itemCount > 0 ? .togglePinSelected : nil
+            }
+            if keyCode == UInt16(kVK_Delete) || keyCode == UInt16(kVK_ForwardDelete) {
+                return itemCount > 0 ? .deleteSelected : nil
+            }
+        }
+
+        return nil
+    }
+}
+
+enum OnboardingState {
+    static let completedKey = "modaPaste.onboardingCompleted"
+    static let legacyPreferenceKeys: [String] = [
+        "modaPaste.paused",
+        "modaPaste.pausedUntil",
+        "modaPaste.persistsHistory",
+        "modaPaste.capacity",
+        "modaPaste.shortcuts",
+        "modaPaste.filterSensitiveContent",
+        "modaPaste.ignoredBundleIDs",
+        "modaPaste.history",
+        "modaPaste.panelPlacement",
+        "modaPaste.showPreview",
+    ]
+
+    static func shouldShow(defaults: UserDefaults, hasExistingHistory: Bool) -> Bool {
+        if defaults.bool(forKey: completedKey) {
+            return false
+        }
+        let hasLegacyPreference = legacyPreferenceKeys.contains { defaults.object(forKey: $0) != nil }
+        if hasExistingHistory || hasLegacyPreference {
+            defaults.set(true, forKey: completedKey)
+            return false
+        }
+        return true
+    }
+
+    static func markCompleted(defaults: UserDefaults) {
+        defaults.set(true, forKey: completedKey)
     }
 }
 
@@ -205,6 +458,46 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
             return nil
         }
         return "\(pixelWidth) × \(pixelHeight)"
+    }
+
+    var lineCount: Int {
+        guard !text.isEmpty else { return 0 }
+        return text.components(separatedBy: .newlines).count
+    }
+
+    var linkURL: URL? {
+        guard kind == .link else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return URL(string: trimmed)
+    }
+
+    var linkDomainSummary: String? {
+        guard let url = linkURL else { return nil }
+        if url.scheme?.lowercased() == "mailto" {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.replacingOccurrences(of: "mailto:", with: "", options: [.caseInsensitive, .anchored])
+        }
+        return url.host
+    }
+
+    var looksLikeCode: Bool {
+        guard kind == .text else { return false }
+        let lines = text.components(separatedBy: .newlines)
+        if lines.count >= 2 && lines.contains(where: { $0.hasPrefix("    ") || $0.hasPrefix("\t") }) {
+            return true
+        }
+        let codeMarkers = [
+            "func ", "import ", "struct ", "class ", "enum ", "let ", "var ",
+            "const ", "function ", "return ", "def ", "SELECT ", "FROM ", "WHERE ",
+            "curl ", "git ", "swift ", "npm ", "=>", "->", "{", "}", "```",
+            "</", "/>", "==", "!=", "&&", "||",
+        ]
+        var hits = 0
+        for marker in codeMarkers where text.contains(marker) {
+            hits += 1
+            if hits >= 2 { return true }
+        }
+        return false
     }
 
     var blobPaths: [String] {

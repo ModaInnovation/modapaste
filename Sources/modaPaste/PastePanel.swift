@@ -4,15 +4,66 @@ import ModaDesign
 import ModaHotKey
 import SwiftUI
 
-private extension PasteFilter {
-    var symbol: String {
-        switch self {
-        case .all: "clock"
-        case .pinned: "pin"
-        case .text: ClipboardKind.text.symbol
-        case .links: ClipboardKind.link.symbol
-        case .images: ClipboardKind.image.symbol
+/// Tracks actual pointer movement so keyboard-triggered scrolling does not
+/// steal selection via synthetic `onHover(true)` callbacks.
+@MainActor
+final class PointerMovementTracker {
+    private var lastLocation: CGPoint?
+    private var monitor: Any?
+    private var lastMoveTimestamp: TimeInterval = 0
+    private let nowProvider: () -> TimeInterval
+    private let mouseLocationProvider: () -> CGPoint
+
+    init(
+        nowProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        mouseLocationProvider: @escaping () -> CGPoint = { NSEvent.mouseLocation }
+    ) {
+        self.nowProvider = nowProvider
+        self.mouseLocationProvider = mouseLocationProvider
+    }
+
+    deinit {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
         }
+    }
+
+    func start() {
+        guard monitor == nil else { return }
+        lastLocation = mouseLocationProvider()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+            guard let self else { return event }
+            self.recordPointerLocation(self.mouseLocationProvider())
+            return event
+        }
+    }
+
+    func stop() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+
+    func recordPointerLocation(_ current: CGPoint) {
+        if let prev = lastLocation {
+            if abs(current.x - prev.x) > 1.0 || abs(current.y - prev.y) > 1.0 {
+                lastLocation = current
+                lastMoveTimestamp = nowProvider()
+            }
+        } else {
+            lastLocation = current
+        }
+    }
+
+    func suppressHover() {
+        lastMoveTimestamp = 0
+        lastLocation = mouseLocationProvider()
+    }
+
+    var movedRecently: Bool {
+        guard lastMoveTimestamp > 0 else { return false }
+        return (nowProvider() - lastMoveTimestamp) < 0.25
     }
 }
 
@@ -21,343 +72,1143 @@ struct PastePanelView: View {
     @ObservedObject var library: ClipboardLibrary
     @ObservedObject var hotKeys: HotKeyCenter<PasteHotKeyAction>
     @FocusState private var searching: Bool
-    @ViewState private var selection: UUID?
+    @ViewState private var pointerTracker = PointerMovementTracker()
 
     private var matches: [PasteItem] {
         library.filtered(query: controller.query, filter: controller.filter)
     }
 
-    private func selectedIndex(in results: [PasteItem]) -> Int? {
-        selection.flatMap { id in results.firstIndex { $0.id == id } } ?? results.indices.first
+    private func resolvedSelectedItem(in results: [PasteItem]) -> PasteItem? {
+        controller.selectedItem(in: results)
     }
 
     var body: some View {
         let results = matches
-        let selectedID = selectedIndex(in: results).map { results[$0].id }
+        let selectedItem = resolvedSelectedItem(in: results)
+        let selectedID = selectedItem?.id
+
         VStack(spacing: 0) {
-            header
-            search
-            filters
-            Divider()
-            ScrollViewReader { scroll in
-                Group {
-                    if results.isEmpty {
-                        emptyState
-                    } else {
-                        ScrollView {
-                            LazyVStack(spacing: 2) {
-                                ForEach(results) { item in
-                                    PasteRow(item: item, selected: item.id == selectedID,
-                                             controller: controller, library: library)
-                                }
-                            }
-                            .padding(.horizontal, 8)
-                        }
-                        .contentMargins(.vertical, 8, for: .scrollContent)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.clear)
-                .onChange(of: selectedID) {
-                    if let selectedID { scroll.scrollTo(selectedID) }
-                }
-                .onChange(of: controller.query) { reset(scroll, results) }
-                .onChange(of: controller.filter) { reset(scroll, results) }
-                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
-                    guard note.object is PastePanel else { return }
-                    reset(scroll, results)
+            searchBar
+            dividerLine
+
+            if library.isPaused {
+                pausedBanner
+                dividerLine
+            }
+
+            HStack(spacing: 0) {
+                listPane(results: results, selectedID: selectedID)
+                    .frame(width: controller.showPreview ? PastePanel.listWidth : nil)
+                    .frame(maxWidth: controller.showPreview ? PastePanel.listWidth : .infinity, maxHeight: .infinity)
+
+                if controller.showPreview {
+                    verticalDividerLine
+                    PreviewPane(
+                        item: selectedItem,
+                        controller: controller,
+                        library: library
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            Divider()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if !controller.pasteAccess && !controller.permissionBannerDismissed {
+                dividerLine
+                permissionStrip
+            }
+
+            dividerLine
             footer(count: results.count)
         }
-        .background {
-            ZStack {
-                ModaVisualEffectView(
-                    material: .popover,
-                    blendingMode: .behindWindow,
-                    state: .active,
-                    cornerRadius: 19
-                )
-                ModaTheme.canvas.opacity(0.55)
-            }
+        .background(ModaTheme.canvas.opacity(0.28))
+        .foregroundStyle(ModaTheme.textPrimary)
+        .tint(ModaTheme.accentFill)
+        .onAppear {
+            searching = true
+            pointerTracker.start()
+            controller.syncSelection(in: results)
         }
-        .foregroundStyle(ModaTheme.ink)
-        .tint(ModaTheme.accent)
-        .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 19, style: .continuous)
-                .strokeBorder(ModaTheme.line, lineWidth: 1)
-        )
-        .onAppear { searching = true }
-        .onKeyPress(keys: [.upArrow, .downArrow]) { key in
-            // 中文输入法组词时，方向键交给候选框。
-            let editor = NSApp.keyWindow?.firstResponder as? NSTextView
-            guard searching, editor?.hasMarkedText() != true, let index = selectedIndex(in: results),
-                  key.modifiers.intersection([.shift, .option, .command, .control]).isEmpty else { return .ignored }
-            let next = index + (key.key == .downArrow ? 1 : -1)
-            if results.indices.contains(next) { selection = results[next].id }
-            return .handled
+        .onDisappear {
+            pointerTracker.stop()
         }
-        .onExitCommand { controller.closePanel() }
+        .onChange(of: controller.searchFocusRequestTick) {
+            searching = true
+        }
+        .onChange(of: controller.query) {
+            pointerTracker.suppressHover()
+            controller.selectedID = matches.first?.id
+            searching = true
+        }
+        .onChange(of: controller.filter) {
+            pointerTracker.suppressHover()
+            controller.selectedID = matches.first?.id
+            searching = true
+        }
+        .onChange(of: results.map(\.id)) {
+            controller.syncSelection(in: results)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            guard note.object is PastePanel else { return }
+            pointerTracker.start()
+            searching = true
+            controller.syncSelection(in: matches)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            guard note.object is PastePanel else { return }
+            pointerTracker.stop()
+        }
     }
 
-    private func reset(_ scroll: ScrollViewProxy, _ results: [PasteItem]) {
-        selection = nil
-        searching = true
-        if let first = results.first { scroll.scrollTo(first.id) }
+    private var dividerLine: some View {
+        Rectangle()
+            .fill(ModaTheme.separator)
+            .frame(height: 1)
     }
 
-    private var header: some View {
-        HStack(spacing: 10) {
-            PasteBrand()
-            Spacer()
-            let pauseAction = library.isPaused ? tr("继续记录", "Resume recording") : tr("暂停记录", "Pause recording")
-            Button { library.isPaused.toggle() } label: {
-                HStack(spacing: 6) {
-                    Circle().fill(library.isPaused ? ModaTheme.warning : ModaTheme.success).frame(width: 7, height: 7)
-                    Text(library.isPaused ? tr("已暂停", "Paused") : tr("记录中", "Recording"))
-                    Image(systemName: library.isPaused ? "play.fill" : "pause.fill").font(.system(size: 10))
-                }
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(library.isPaused ? ModaTheme.warning : ModaTheme.quiet)
-                .padding(.horizontal, 10).frame(height: 26)
-                .background(library.isPaused ? ModaTheme.warning.opacity(0.09) : ModaTheme.well, in: Capsule())
-            }
-            .buttonStyle(.plain).help(pauseAction).accessibilityLabel(pauseAction)
-            IconAction(title: tr("设置", "Settings"), symbol: "gearshape", action: controller.showSettings)
-                .keyboardShortcut(",")
-        }
-        .padding(.horizontal, 15).frame(height: 56)
+    private var verticalDividerLine: some View {
+        Rectangle()
+            .fill(ModaTheme.separator)
+            .frame(width: 1)
     }
 
-    private var search: some View {
-        HStack(spacing: 9) {
-            Image(systemName: "magnifyingglass").foregroundStyle(searching ? ModaTheme.accent : ModaTheme.quiet)
-            TextField(tr("搜索内容或来源应用", "Search by content or app"), text: $controller.query)
-                .textFieldStyle(.plain).focused($searching)
-                .onSubmit {
-                    // 文本框可能复用上次渲染的提交回调，回车时再读取选中项。
-                    let results = matches
-                    if let index = selectedIndex(in: results) {
-                        let plainTextOnly = NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false
-                        controller.paste(results[index], plainTextOnly: plainTextOnly)
-                    }
-                }
+    // MARK: - Search Bar (44pt)
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(searching ? ModaTheme.accentText : ModaTheme.textSecondary)
+                .accessibilityHidden(true)
+
+            TextField(tr("搜索内容或来源应用…", "Search content or source app…"), text: $controller.query)
+                .textFieldStyle(.plain)
+                .font(.system(size: 14.5))
+                .focused($searching)
+                .accessibilityLabel(tr("搜索剪贴板历史", "Search clipboard history"))
+
             if !controller.query.isEmpty {
                 IconAction(title: tr("清除搜索", "Clear search"), symbol: "xmark.circle.fill") {
                     controller.query = ""
-                }
-            }
-        }
-        .font(.system(size: 15))
-        .padding(.horizontal, 12).frame(height: 40)
-        .background(ModaTheme.card, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(searching ? ModaTheme.accent.opacity(0.48) : ModaTheme.line)
-        )
-        .padding(.horizontal, 15)
-    }
-
-    private var filters: some View {
-        HStack(spacing: 2) {
-            ForEach(PasteFilter.allCases) { filter in
-                Segment(title: filter.title, symbol: filter.symbol, selected: controller.filter == filter) {
-                    controller.filter = filter
                     searching = true
                 }
             }
+
+            filterMenu
+
+            IconAction(
+                title: controller.showPreview
+                    ? tr("隐藏预览栏", "Hide preview pane")
+                    : tr("显示预览栏", "Show preview pane"),
+                symbol: "sidebar.right",
+                active: controller.showPreview
+            ) {
+                controller.togglePreview()
+                searching = true
+            }
+
+            IconAction(
+                title: tr("设置 (⌘,)", "Settings (⌘,)"),
+                symbol: "gearshape",
+                action: controller.showSettings
+            )
         }
-        .padding(3).background(ModaTheme.well, in: Capsule())
-        .padding(.horizontal, 15).padding(.vertical, 12)
+        .padding(.horizontal, 12)
+        .frame(height: 44)
     }
 
-    private var emptyState: some View {
-        VStack(spacing: 10) {
-            if !controller.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Image(systemName: "magnifyingglass")
-                Text(tr("没有匹配的记录", "No matching items")).font(.headline)
-                Button(tr("清除搜索", "Clear search")) { controller.query = "" }.buttonStyle(ActionStyle())
-            } else if controller.filter != .all {
-                Image(systemName: controller.filter.symbol)
-                if controller.filter == .pinned {
-                    Text(tr("还没有置顶的记录", "No pinned items yet")).font(.headline)
-                    Text(tr("点击记录右侧的图钉，将常用内容放在这里。", "Click the pin beside an item to keep it here."))
-                } else {
-                    Text(tr("暂无\(controller.filter.title)记录", "No items in \(controller.filter.title)")).font(.headline)
+    private var filterMenu: some View {
+        Menu {
+            ForEach(PasteFilter.allCases) { item in
+                Button {
+                    controller.filter = item
+                    searching = true
+                } label: {
+                    Label {
+                        Text(item.title)
+                    } icon: {
+                        Image(systemName: controller.filter == item ? "checkmark" : item.symbol)
+                    }
                 }
-                Button(tr("查看全部", "Show all")) { controller.filter = .all }.buttonStyle(ActionStyle())
-            } else if library.isPaused {
-                Image(systemName: "pause.circle")
-                Text(tr("记录已暂停", "Recording paused")).font(.headline)
-                Button(tr("继续记录", "Resume recording")) { library.isPaused = false }.buttonStyle(ActionStyle())
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: controller.filter.symbol)
+                    .font(.system(size: 11, weight: .medium))
+                Text(controller.filter.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(ModaTheme.textTertiary)
+            }
+            .foregroundStyle(controller.filter == .all ? ModaTheme.textSecondary : ModaTheme.accentText)
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .background(
+                controller.filter == .all ? ModaTheme.surfaceWell : ModaTheme.selectedFill,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(
+                        controller.filter == .all ? ModaTheme.separator : ModaTheme.selectedBorder,
+                        lineWidth: 0.75
+                    )
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(tr("筛选类型 (Tab / ⇧Tab)", "Filter type (Tab / ⇧Tab)"))
+        .accessibilityLabel(tr("筛选类型：\(controller.filter.title)", "Filter: \(controller.filter.title)"))
+    }
+
+    // MARK: - Paused Banner (28pt, shown only when paused)
+
+    private var pausedBanner: some View {
+        let message: String = {
+            if let minutes = library.remainingPauseMinutes() {
+                return tr("已暂停记录（剩余 \(minutes) 分钟）· 点击恢复",
+                          "Recording paused (\(minutes) min left) · Click to resume")
+            }
+            return tr("已暂停记录 · 点击恢复", "Recording paused · Click to resume")
+        }()
+
+        return Button {
+            library.resumeRecording()
+            searching = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "pause.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(ModaBannerTone.warning.accentColor)
+                Text(message)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(ModaBannerTone.warning.accentColor)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Image(systemName: "play.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(ModaBannerTone.warning.accentColor)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(ModaBannerTone.warning.backgroundTint)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(message)
+    }
+
+    // MARK: - Left List Pane
+
+    private func listPane(results: [PasteItem], selectedID: UUID?) -> some View {
+        Group {
+            if results.isEmpty {
+                listEmptyState
             } else {
-                Image(nsImage: PasteAssets.appIcon).resizable().frame(width: 74, height: 74).accessibilityHidden(true)
-                Text(tr("还没有剪贴板记录", "No clipboard history yet")).font(.headline)
-                if let combo = hotKeys.bindings[.togglePanel] {
-                    Text(tr("复制文本、链接、文件或图片后，按 \(combo.display) 在这里查看。",
-                            "Copy text, a link, a file or an image, then press \(combo.display) to see it here."))
-                } else {
-                    Text(tr("复制文本、链接、文件或图片后，点击菜单栏图标在这里查看。",
-                            "Copy text, a link, a file or an image, then click the menu bar icon to see it here."))
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        LazyVStack(spacing: 1) {
+                            ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
+                                PasteRow(
+                                    item: item,
+                                    index: index,
+                                    selected: item.id == selectedID,
+                                    controller: controller,
+                                    library: library,
+                                    onSelectFromPointer: {
+                                        guard pointerTracker.movedRecently else { return }
+                                        if controller.selectedID != item.id {
+                                            controller.selectedID = item.id
+                                        }
+                                    },
+                                    onTogglePin: {
+                                        library.togglePin(item)
+                                        controller.selectedID = item.id
+                                        searching = true
+                                    }
+                                )
+                                .id(item.id)
+                            }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
+                    }
+                    .scrollIndicators(.automatic)
+                    .onChange(of: controller.lastKeyboardNavigationTick) {
+                        pointerTracker.suppressHover()
+                        if let selectedID = controller.selectedID {
+                            scroll.scrollTo(selectedID)
+                        }
+                    }
+                    .onChange(of: controller.query) {
+                        if let first = results.first { scroll.scrollTo(first.id, anchor: .top) }
+                    }
+                    .onChange(of: controller.filter) {
+                        if let first = results.first { scroll.scrollTo(first.id, anchor: .top) }
+                    }
                 }
             }
         }
-        .imageScale(.large).font(.system(size: 13)).foregroundStyle(ModaTheme.quiet)
-        .multilineTextAlignment(.center).padding(24)
     }
+
+    private var listEmptyState: some View {
+        VStack {
+            if !controller.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ModaEmptyState(
+                    symbol: "magnifyingglass",
+                    title: tr("没有匹配的记录", "No matching items"),
+                    actionTitle: tr("清除搜索", "Clear search"),
+                    onAction: {
+                        controller.query = ""
+                        searching = true
+                    }
+                )
+            } else if controller.filter != .all {
+                ModaEmptyState(
+                    symbol: controller.filter.symbol,
+                    title: controller.filter == .pinned
+                        ? tr("还没有置顶的记录", "No pinned items yet")
+                        : tr("暂无\(controller.filter.title)记录", "No \(controller.filter.title.lowercased()) items"),
+                    message: controller.filter == .pinned
+                        ? tr("按 ⌘P 或点击行右侧图钉固定常用内容。", "Press ⌘P or click the pin icon to keep frequent items here.")
+                        : nil,
+                    actionTitle: tr("查看全部", "Show all"),
+                    onAction: {
+                        controller.filter = .all
+                        searching = true
+                    }
+                )
+            } else if library.isPaused {
+                ModaEmptyState(
+                    symbol: "pause.circle",
+                    title: tr("记录已暂停", "Recording paused"),
+                    actionTitle: tr("继续记录", "Resume recording"),
+                    onAction: {
+                        library.resumeRecording()
+                        searching = true
+                    }
+                )
+            } else {
+                let message: String = {
+                    if let combo = hotKeys.bindings[.togglePanel] {
+                        return tr("复制文本、链接、图片、文件或颜色后，按 \(combo.display) 查看。",
+                                  "Copy text, a link, image, file or color, then press \(combo.display).")
+                    }
+                    return tr("复制文本、链接、图片、文件或颜色后，点击菜单栏图标查看。",
+                              "Copy text, a link, image, file or color, then click the menu bar icon.")
+                }()
+                ModaEmptyState(
+                    symbol: "doc.on.clipboard",
+                    title: tr("还没有剪贴板记录", "No clipboard history yet"),
+                    message: message
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Gentle Permission Strip
+
+    private var permissionStrip: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "hand.raised.circle")
+                .font(.system(size: 12))
+                .foregroundStyle(ModaTheme.textSecondary)
+                .accessibilityHidden(true)
+
+            Text(tr("未开启自动粘贴（当前仅复制）", "Auto-paste disabled (copy only)"))
+                .font(.system(size: 11.5))
+                .foregroundStyle(ModaTheme.textSecondary)
+                .lineLimit(1)
+
+            Text("·")
+                .font(.system(size: 11.5))
+                .foregroundStyle(ModaTheme.textTertiary)
+
+            Button(tr("开启权限", "Enable")) {
+                _ = controller.requestPasteAccess()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(ModaTheme.accentText)
+
+            Spacer(minLength: 4)
+
+            Button {
+                controller.permissionBannerDismissed = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(ModaTheme.textTertiary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(tr("关闭提示", "Dismiss"))
+            .accessibilityLabel(tr("关闭提示", "Dismiss"))
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 28)
+        .background(ModaTheme.surfaceWell.opacity(0.65))
+    }
+
+    // MARK: - Footer (30pt)
 
     private func footer(count: Int) -> some View {
-        HStack(spacing: 5) {
-            Text(tr("\(count) 条记录", count == 1 ? "1 item" : "\(count) items")).monospacedDigit()
-            Spacer()
-            if count > 1 {
-                KeyCap(text: "↑", compact: true)
-                KeyCap(text: "↓", compact: true)
-                Text(tr("选择", "Select")).padding(.trailing, 9)
+        HStack(spacing: 8) {
+            if controller.showPreview {
+                HStack(spacing: 10) {
+                    shortcutHint("↩", tr("粘贴", "Paste"))
+                    shortcutHint("⇧↩", tr("纯文本", "Plain"))
+                    shortcutHint("⌘C", tr("复制", "Copy"))
+                    shortcutHint("⌘P", tr("置顶", "Pin"))
+                }
+            } else {
+                HStack(spacing: 8) {
+                    shortcutHint("↩", tr("粘贴", "Paste"))
+                    shortcutHint("⇧↩", tr("纯文本", "Plain"))
+                    shortcutHint("⌘C", tr("复制", "Copy"))
+                }
             }
-            if count > 0 {
-                KeyCap(text: "↩", compact: true)
-                Text(tr("粘贴", "Paste"))
-            }
+
+            Spacer(minLength: 4)
+
+            Text(tr("\(count) 条", count == 1 ? "1 item" : "\(count) items"))
+                .font(.system(size: 11.5))
+                .monospacedDigit()
+                .foregroundStyle(ModaTheme.textTertiary)
+                .lineLimit(1)
         }
-        .font(.system(size: 12)).foregroundStyle(ModaTheme.quiet)
-        .padding(.horizontal, 17).frame(height: 39)
+        .padding(.horizontal, 12)
+        .frame(height: 30)
+    }
+
+    private func shortcutHint(_ keys: String, _ label: String) -> some View {
+        HStack(spacing: 3) {
+            Text(verbatim: keys)
+                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                .foregroundStyle(ModaTheme.textSecondary)
+                .padding(.horizontal, 4)
+                .frame(minWidth: 18, minHeight: 16)
+                .background(ModaTheme.surfaceWell, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(ModaTheme.textTertiary)
+                .lineLimit(1)
+        }
     }
 }
 
+// MARK: - Compact List Row (36-40pt)
+
 private struct PasteRow: View {
     let item: PasteItem
+    let index: Int
     let selected: Bool
     let controller: PasteController
     let library: ClipboardLibrary
+    let onSelectFromPointer: () -> Void
+    let onTogglePin: () -> Void
+
     @ViewState private var hovered = false
     @ViewState private var thumbnailImage: NSImage?
+    @ViewState private var sourceIcon: NSImage?
+    @ViewState private var fileIcon: NSImage?
 
-    private var pinTitle: String { item.isPinned ? tr("取消置顶", "Unpin") : tr("置顶", "Pin") }
+    private var pinTitle: String {
+        item.isPinned ? tr("取消置顶", "Unpin") : tr("置顶", "Pin")
+    }
+
+    private var rowTitle: String {
+        switch item.kind {
+        case .image:
+            if let dimensions = item.dimensionsLabel {
+                return "\(item.title) · \(dimensions)"
+            }
+            return item.title
+        case .color:
+            return item.colorHex ?? item.preview
+        case .file, .link, .text:
+            return item.preview
+        }
+    }
+
+    private var shortRelativeTime: String {
+        let elapsed = max(0, Date().timeIntervalSince(item.lastUsedAt))
+        if elapsed < 60 { return tr("刚刚", "now") }
+        if elapsed < 3600 {
+            let mins = Int(elapsed / 60)
+            return tr("\(mins)分钟", "\(mins)m")
+        }
+        if elapsed < 86400 {
+            let hours = Int(elapsed / 3600)
+            return tr("\(hours)小时", "\(hours)h")
+        }
+        let days = Int(elapsed / 86400)
+        return tr("\(days)天", "\(days)d")
+    }
 
     var body: some View {
-        HStack(spacing: 6) {
-            Button { controller.paste(item) } label: {
-                HStack(spacing: 11) {
-                    thumbnail
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 7) {
-                            Text(verbatim: item.kind == .image || item.kind == .file ? item.title : item.preview)
-                                .font(.system(size: 14, weight: .medium))
-                                .lineLimit(2).multilineTextAlignment(.leading)
-                            if item.kind == .image, let dimensions = item.dimensionsLabel {
-                                Text(verbatim: dimensions)
-                                    .font(.system(size: 12)).foregroundStyle(ModaTheme.quiet)
-                            } else if item.kind == .color, let hex = item.colorHex,
-                                      hex.caseInsensitiveCompare(item.preview) != .orderedSame {
-                                Text(verbatim: hex)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(ModaTheme.quiet)
-                            }
-                        }
-                        HStack(spacing: 5) {
-                            if let app = item.sourceApp, !app.isEmpty {
-                                Text(verbatim: app)
-                                Text("·")
-                            }
-                            Text(item.lastUsedAt, format: .relative(presentation: .named, unitsStyle: .abbreviated))
-                        }
-                        .lineLimit(1).font(.system(size: 12)).foregroundStyle(ModaTheme.quiet)
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        HStack(spacing: 8) {
+            leadingVisual
+
+            Text(verbatim: rowTitle)
+                .font(.system(size: 13, weight: selected ? .medium : .regular))
+                .foregroundStyle(ModaTheme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 5) {
+                if item.isPinned {
+                    Button(action: onTogglePin) {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(ModaTheme.accentText)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
                     }
-                    Spacer(minLength: 0)
+                    .buttonStyle(.plain)
+                    .help(pinTitle)
+                    .accessibilityLabel(pinTitle)
+                } else if hovered || selected {
+                    Button(action: onTogglePin) {
+                        Image(systemName: "pin")
+                            .font(.system(size: 10))
+                            .foregroundStyle(ModaTheme.textTertiary)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(pinTitle)
+                    .accessibilityLabel(pinTitle)
                 }
-                .padding(.vertical, 10).padding(.leading, 10)
-                .contentShape(Rectangle())
+
+                Text(verbatim: shortRelativeTime)
+                    .font(.system(size: 10.5))
+                    .monospacedDigit()
+                    .foregroundStyle(ModaTheme.textTertiary)
+                    .lineLimit(1)
+
+                if index < 9 {
+                    Text(verbatim: "⌘\(index + 1)")
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .foregroundStyle(selected ? ModaTheme.accentText : ModaTheme.textTertiary.opacity(0.85))
+                        .frame(width: 20, height: 16)
+                        .background(
+                            selected ? ModaTheme.accentFill.opacity(0.14) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        )
+                        .accessibilityHidden(true)
+                }
             }
-            .buttonStyle(.plain).help(tr("粘贴到当前 App", "Paste into the active app"))
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            IconAction(title: pinTitle, symbol: item.isPinned ? "pin.fill" : "pin", active: item.isPinned) {
-                library.togglePin(item)
-            }
-            .padding(.trailing, 8)
+            .layoutPriority(1)
         }
-        .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.well : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(selected ? ModaTheme.selectedBorder : .clear)
-        )
-        .onHover { hovered = $0 }
+        .padding(.horizontal, 8)
+        .frame(height: item.kind == .image ? 40 : 36)
+        .background(selected ? ModaTheme.selectedFill : Color.clear, in: shape)
+        .contentShape(shape)
+        .onTapGesture {
+            controller.paste(item)
+        }
+        .onHover { isHovering in
+            hovered = isHovering
+            if isHovering {
+                onSelectFromPointer()
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint(tr("点击或按回车粘贴", "Click or press Return to paste"))
         .task(id: "\(library.persistsHistory)-\(item.thumbBlobPath ?? item.imageBlobPath ?? item.id.uuidString)") {
             guard item.kind == .image else { return }
             let loaded = await library.thumbnailCache.loadThumbnail(for: item, store: library.activeStore)
             if !Task.isCancelled { thumbnailImage = loaded }
         }
-        .contextMenu {
-            Button(tr("粘贴", "Paste"), systemImage: "doc.on.clipboard") { controller.paste(item) }
-            if item.richBlobPath != nil {
-                Button(tr("粘贴纯文本", "Paste Plain Text"), systemImage: "text.alignleft") {
-                    controller.paste(item, plainTextOnly: true)
-                }
+        .task(id: item.sourceBundleID ?? "") {
+            guard let bundleID = item.sourceBundleID, !bundleID.isEmpty else {
+                sourceIcon = nil
+                return
             }
-            Button(pinTitle, systemImage: item.isPinned ? "pin.slash" : "pin") { library.togglePin(item) }
-            Divider()
-            Button(tr("删除", "Delete"), systemImage: "trash", role: .destructive) { library.remove(item) }
+            if let cached = library.appIconCache.cachedIcon(for: bundleID) {
+                sourceIcon = cached
+                return
+            }
+            sourceIcon = nil
+            let loaded = await library.appIconCache.loadIcon(for: bundleID)
+            if !Task.isCancelled { sourceIcon = loaded }
+        }
+        .task(id: item.kind == .file ? item.filePaths.first ?? "" : "") {
+            guard item.kind == .file, item.filePaths.count == 1, let path = item.filePaths.first else {
+                fileIcon = nil
+                return
+            }
+            fileIcon = nil
+            let loaded: NSImage? = await Task.detached(priority: .utility) {
+                guard FileManager.default.fileExists(atPath: path) else { return nil }
+                return NSWorkspace.shared.icon(forFile: path)
+            }.value
+            if !Task.isCancelled { fileIcon = loaded }
+        }
+        .contextMenu {
+            rowContextMenu
         }
     }
 
-    @ViewBuilder private var thumbnail: some View {
+    @ViewBuilder
+    private var leadingVisual: some View {
         switch item.kind {
+        case .color:
+            let swatch = item.colorHex.flatMap(ClipboardClassifier.nsColor(fromHex:)).map { Color(nsColor: $0) }
+            if let swatch {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(swatch)
+                    .frame(width: 18, height: 18)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(ModaTheme.separator, lineWidth: 0.75)
+                    )
+            } else {
+                kindSymbolFallback
+            }
+
         case .image:
             ZStack {
                 if let thumbnailImage {
-                    Image(nsImage: thumbnailImage).resizable().scaledToFit()
-                } else {
-                    Image(systemName: item.kind.symbol).foregroundStyle(ModaTheme.quiet)
-                }
-            }
-            .frame(width: 82, height: 54)
-            .background(ModaTheme.well)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        case .color:
-            let swatch = item.colorHex.flatMap(ClipboardClassifier.nsColor(fromHex:)).map { Color(nsColor: $0) }
-            ZStack {
-                if let swatch {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(swatch)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(ModaTheme.line, lineWidth: 1)
-                        )
+                    Image(nsImage: thumbnailImage)
+                        .resizable()
+                        .scaledToFill()
                 } else {
                     Image(systemName: item.kind.symbol)
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(selected ? ModaTheme.accent : ModaTheme.quiet)
-                        .frame(width: 36, height: 36)
-                        .background(ModaTheme.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .font(.system(size: 12))
+                        .foregroundStyle(ModaTheme.textTertiary)
                 }
             }
-            .frame(width: 36, height: 36)
+            .frame(width: 28, height: 28)
+            .background(ModaTheme.surfaceWell)
+            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(ModaTheme.separator, lineWidth: 0.5)
+            )
+
         case .file:
-            if item.filePaths.count == 1,
-               FileManager.default.fileExists(atPath: item.filePaths[0]) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: item.filePaths[0]))
+            if let sourceIcon {
+                Image(nsImage: sourceIcon)
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 34, height: 34)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 18, height: 18)
+            } else if let fileIcon {
+                Image(nsImage: fileIcon)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 18, height: 18)
             } else {
-                Image(systemName: item.filePaths.count > 1 ? "doc.on.doc" : item.kind.symbol)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(selected ? ModaTheme.accent : ModaTheme.quiet)
-                    .frame(width: 36, height: 36)
-                    .background(selected ? ModaTheme.selectedFill : ModaTheme.well,
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                kindSymbolFallback
             }
+
         case .link, .text:
-            Image(systemName: item.kind.symbol)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(item.kind == .link || selected ? ModaTheme.accent : ModaTheme.quiet)
-                .frame(width: 36, height: 36)
-                .background(item.kind == .link || selected ? ModaTheme.selectedFill : ModaTheme.well,
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            if let sourceIcon {
+                Image(nsImage: sourceIcon)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 18, height: 18)
+            } else {
+                kindSymbolFallback
+            }
+        }
+    }
+
+    private var kindSymbolFallback: some View {
+        Image(systemName: item.kind.symbol)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(selected ? ModaTheme.accentText : ModaTheme.textSecondary)
+            .frame(width: 18, height: 18)
+    }
+
+    @ViewBuilder
+    private var rowContextMenu: some View {
+        Button {
+            controller.paste(item)
+        } label: {
+            Label(tr("粘贴 (↩)", "Paste (↩)"), systemImage: "doc.on.clipboard")
+        }
+
+        if item.kind == .text || item.kind == .link || item.kind == .color {
+            Button {
+                controller.paste(item, plainTextOnly: true)
+            } label: {
+                Label(tr("纯文本粘贴 (⇧↩)", "Paste Plain Text (⇧↩)"), systemImage: "text.alignleft")
+            }
+        }
+
+        Button {
+            controller.copyOnly(item)
+        } label: {
+            Label(tr("仅复制 (⌘C)", "Copy Only (⌘C)"), systemImage: "doc.on.doc")
+        }
+
+        Button(action: onTogglePin) {
+            Label(
+                item.isPinned ? tr("取消置顶 (⌘P)", "Unpin (⌘P)") : tr("置顶 (⌘P)", "Pin (⌘P)"),
+                systemImage: item.isPinned ? "pin.slash" : "pin"
+            )
+        }
+
+        if item.kind == .link, item.linkURL != nil {
+            Divider()
+            Button {
+                controller.openLink(item)
+            } label: {
+                Label(tr("打开链接", "Open Link"), systemImage: "safari")
+            }
+        } else if item.kind == .file, !item.filePaths.isEmpty {
+            Divider()
+            Button {
+                controller.revealInFinder(item)
+            } label: {
+                Label(tr("在访达中显示", "Reveal in Finder"), systemImage: "folder")
+            }
+        } else if item.kind == .image, item.imageBlobPath != nil {
+            Divider()
+            Button {
+                controller.saveImage(item)
+            } label: {
+                Label(tr("保存图片…", "Save Image…"), systemImage: "square.and.arrow.down")
+            }
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            library.remove(item)
+        } label: {
+            Label(tr("删除 (⌘⌫)", "Delete (⌘⌫)"), systemImage: "trash")
+        }
+    }
+}
+
+// MARK: - Right Live Detail Preview Pane
+
+private struct PreviewPane: View {
+    let item: PasteItem?
+    let controller: PasteController
+    let library: ClipboardLibrary
+
+    @ViewState private var fullImage: NSImage?
+    @ViewState private var imageByteSize: Int64?
+    @ViewState private var isLoadingImage = false
+    @ViewState private var fileMetadata: [String: (exists: Bool, size: Int64?)] = [:]
+    @ViewState private var fileIcons: [String: NSImage] = [:]
+    @ViewState private var sourceIcon: NSImage?
+
+    var body: some View {
+        Group {
+            if let item {
+                VStack(spacing: 0) {
+                    previewContent(for: item)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+                    Rectangle()
+                        .fill(ModaTheme.separator)
+                        .frame(height: 1)
+
+                    metadataBar(for: item)
+                }
+                .task(id: "\(library.persistsHistory)-\(item.id.uuidString)-\(item.imageBlobPath ?? "")") {
+                    fullImage = nil
+                    imageByteSize = nil
+                    isLoadingImage = false
+                    fileMetadata = [:]
+                    fileIcons = [:]
+                    if item.kind == .image {
+                        isLoadingImage = true
+                        let loaded = await library.thumbnailCache.loadFullImage(for: item, store: library.activeStore)
+                        if !Task.isCancelled {
+                            fullImage = loaded.image
+                            imageByteSize = loaded.byteSize
+                            isLoadingImage = false
+                        }
+                    } else if item.kind == .file {
+                        let paths = item.filePaths
+                        let loaded = await Task.detached(priority: .utility) { () -> ([String: (exists: Bool, size: Int64?)], [String: NSImage]) in
+                            let fm = FileManager.default
+                            var meta: [String: (exists: Bool, size: Int64?)] = [:]
+                            var icons: [String: NSImage] = [:]
+                            for path in paths {
+                                let exists = fm.fileExists(atPath: path)
+                                var size: Int64?
+                                if exists {
+                                    if let attrs = try? fm.attributesOfItem(atPath: path) {
+                                        size = (attrs[.size] as? NSNumber)?.int64Value
+                                    }
+                                    icons[path] = NSWorkspace.shared.icon(forFile: path)
+                                }
+                                meta[path] = (exists: exists, size: size)
+                            }
+                            return (meta, icons)
+                        }.value
+                        if !Task.isCancelled {
+                            fileMetadata = loaded.0
+                            fileIcons = loaded.1
+                        }
+                    }
+                }
+                .task(id: item.sourceBundleID ?? "") {
+                    guard let bundleID = item.sourceBundleID, !bundleID.isEmpty else {
+                        sourceIcon = nil
+                        return
+                    }
+                    if let cached = library.appIconCache.cachedIcon(for: bundleID) {
+                        sourceIcon = cached
+                        return
+                    }
+                    sourceIcon = nil
+                    let loaded = await library.appIconCache.loadIcon(for: bundleID)
+                    if !Task.isCancelled { sourceIcon = loaded }
+                }
+            } else {
+                ModaEmptyState(
+                    symbol: "eye",
+                    title: tr("预览区域", "Preview"),
+                    message: tr("选择左侧任意记录以查看完整内容与详情。", "Select an item on the left to inspect its full content and details.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func previewContent(for item: PasteItem) -> some View {
+        switch item.kind {
+        case .text:
+            textPreview(for: item)
+        case .link:
+            linkPreview(for: item)
+        case .image:
+            imagePreview(for: item)
+        case .color:
+            colorPreview(for: item)
+        case .file:
+            filePreview(for: item)
+        }
+    }
+
+    private func textPreview(for item: PasteItem) -> some View {
+        let isCode = item.looksLikeCode
+        return ScrollView {
+            Text(verbatim: item.text)
+                .font(isCode
+                      ? .system(size: 12, design: .monospaced)
+                      : .system(size: 13))
+                .foregroundStyle(ModaTheme.textPrimary)
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .padding(14)
+        }
+    }
+
+    private func linkPreview(for item: PasteItem) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(ModaTheme.accentText)
+                        .frame(width: 34, height: 34)
+                        .background(ModaTheme.selectedFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: item.linkDomainSummary ?? tr("链接", "Link"))
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(ModaTheme.textPrimary)
+                            .lineLimit(1)
+                        if let scheme = item.linkURL?.scheme?.uppercased() {
+                            Text(verbatim: scheme)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(ModaTheme.textTertiary)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if item.linkURL != nil {
+                        Button(tr("打开链接", "Open Link")) {
+                            controller.openLink(item)
+                        }
+                        .buttonStyle(ActionStyle(size: .small))
+                    }
+                }
+                .padding(10)
+                .background(ModaTheme.surfaceWell.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(ModaTheme.separator, lineWidth: 0.75)
+                )
+
+                Text(verbatim: item.text)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(ModaTheme.accentText)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(ModaTheme.surfaceElevated.opacity(0.45), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(ModaTheme.separator, lineWidth: 0.5)
+                    )
+            }
+            .padding(14)
+        }
+    }
+
+    private func imagePreview(for item: PasteItem) -> some View {
+        VStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(ModaTheme.surfaceWell.opacity(0.6))
+                if let fullImage {
+                    Image(nsImage: fullImage)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(8)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else if isLoadingImage {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    VStack(spacing: 6) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.system(size: 22))
+                            .foregroundStyle(ModaTheme.textTertiary)
+                        Text(tr("无法加载图片预览", "Unable to load image preview"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(ModaTheme.textSecondary)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(ModaTheme.separator, lineWidth: 0.75)
+            )
+
+            HStack(spacing: 8) {
+                if let dimensions = item.dimensionsLabel {
+                    Text(verbatim: dimensions)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(ModaTheme.textSecondary)
+                }
+                if let imageByteSize {
+                    Text("·").foregroundStyle(ModaTheme.textTertiary)
+                    Text(verbatim: ByteCountFormatter.string(fromByteCount: imageByteSize, countStyle: .file))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(ModaTheme.textSecondary)
+                }
+                Spacer(minLength: 4)
+                if item.imageBlobPath != nil {
+                    Button(tr("保存图片…", "Save Image…")) {
+                        controller.saveImage(item)
+                    }
+                    .buttonStyle(ActionStyle(size: .small))
+                }
+            }
+        }
+        .padding(14)
+    }
+
+    private func colorPreview(for item: PasteItem) -> some View {
+        let hex = item.colorHex ?? item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let color = ClipboardClassifier.nsColor(fromHex: hex).map { Color(nsColor: $0) }
+        let formats = ClipboardClassifier.colorFormats(fromHex: hex)
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(color ?? ModaTheme.surfaceWell)
+                    .frame(height: 132)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(ModaTheme.separator, lineWidth: 0.75)
+                    )
+
+                if let formats {
+                    VStack(spacing: 6) {
+                        colorFormatRow("HEX", formats.hex)
+                        colorFormatRow("RGB", formats.rgb)
+                        colorFormatRow("HSL", formats.hsl)
+                    }
+                } else {
+                    Text(verbatim: item.text)
+                        .font(.system(size: 13, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(14)
+        }
+    }
+
+    private func colorFormatRow(_ label: String, _ value: String) -> some View {
+        Button {
+            controller.copyRawString(value, message: tr("已复制 \(value)", "Copied \(value)"))
+        } label: {
+            HStack {
+                Text(verbatim: label)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(ModaTheme.textTertiary)
+                    .frame(width: 36, alignment: .leading)
+                Text(verbatim: value)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(ModaTheme.textPrimary)
+                Spacer(minLength: 4)
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 11))
+                    .foregroundStyle(ModaTheme.textTertiary)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(ModaTheme.surfaceWell.opacity(0.6), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(ModaTheme.separator, lineWidth: 0.5)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(tr("点击复制 \(label)", "Click to copy \(label)"))
+    }
+
+    private func filePreview(for item: PasteItem) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(item.filePaths, id: \.self) { path in
+                    let meta = fileMetadata[path]
+                    let exists = meta?.exists ?? true
+                    let url = URL(fileURLWithPath: path)
+                    HStack(spacing: 10) {
+                        if let icon = fileIcons[path] {
+                            Image(nsImage: icon)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 28, height: 28)
+                        } else if !exists {
+                            Image(systemName: "doc.questionmark")
+                                .font(.system(size: 18))
+                                .foregroundStyle(ModaTheme.warning)
+                                .frame(width: 28, height: 28)
+                        } else {
+                            Image(systemName: "doc")
+                                .font(.system(size: 18))
+                                .foregroundStyle(ModaTheme.textTertiary)
+                                .frame(width: 28, height: 28)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: url.lastPathComponent)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(ModaTheme.textPrimary)
+                                .lineLimit(1)
+                            Text(verbatim: path)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(ModaTheme.textTertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 4)
+                        if !exists {
+                            Text(tr("已移动", "Missing"))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(ModaTheme.warning)
+                        } else if let size = meta?.size {
+                            Text(verbatim: ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                                .font(.system(size: 11))
+                                .foregroundStyle(ModaTheme.textSecondary)
+                                .monospacedDigit()
+                        }
+                    }
+                    .padding(8)
+                    .background(ModaTheme.surfaceWell.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(ModaTheme.separator, lineWidth: 0.5)
+                    )
+                }
+
+                if !item.filePaths.isEmpty {
+                    Button(tr("在访达中显示", "Reveal in Finder")) {
+                        controller.revealInFinder(item)
+                    }
+                    .buttonStyle(ActionStyle(size: .small))
+                    .padding(.top, 4)
+                }
+            }
+            .padding(14)
+        }
+    }
+
+    // MARK: - Metadata Bar
+
+    private func metadataBar(for item: PasteItem) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                if let sourceIcon {
+                    Image(nsImage: sourceIcon)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 14, height: 14)
+                } else {
+                    Image(systemName: item.kind.symbol)
+                        .font(.system(size: 11))
+                        .foregroundStyle(ModaTheme.textTertiary)
+                }
+                Text(verbatim: item.sourceApp ?? tr("未知来源", "Unknown"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(ModaTheme.textSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            Text(verbatim: itemMetric(for: item))
+                .font(.system(size: 11))
+                .foregroundStyle(ModaTheme.textTertiary)
+                .monospacedDigit()
+                .lineLimit(1)
+
+            Text("·")
+                .font(.system(size: 11))
+                .foregroundStyle(ModaTheme.textTertiary)
+
+            Text(item.lastUsedAt, format: .dateTime.month().day().hour().minute())
+                .font(.system(size: 11))
+                .foregroundStyle(ModaTheme.textTertiary)
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 30)
+    }
+
+    private func itemMetric(for item: PasteItem) -> String {
+        switch item.kind {
+        case .text, .link:
+            let lines = item.lineCount
+            return tr("\(item.charCount) 字符 · \(lines) 行", "\(item.charCount) chars · \(lines) ln")
+        case .image:
+            if let dimensions = item.dimensionsLabel {
+                return dimensions
+            }
+            return tr("图片", "Image")
+        case .file:
+            let count = item.filePaths.count
+            return tr("\(count) 个文件", count == 1 ? "1 file" : "\(count) files")
+        case .color:
+            return item.colorHex ?? tr("颜色", "Color")
         }
     }
 }

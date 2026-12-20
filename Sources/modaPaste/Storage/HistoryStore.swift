@@ -234,6 +234,8 @@ final class HistoryStore: @unchecked Sendable {
             case .text: clauses.append("i.kind = 'text'")
             case .links: clauses.append("i.kind = 'link'")
             case .images: clauses.append("i.kind = 'image'")
+            case .files: clauses.append("i.kind = 'file'")
+            case .colors: clauses.append("i.kind = 'color'")
             }
 
             let matchExpr = trimmed.isEmpty ? nil : Self.ftsMatchExpression(for: trimmed)

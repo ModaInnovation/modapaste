@@ -125,11 +125,14 @@ struct HotKeyAndPermissionsTests {
         #expect(!controller.pasteAccess)
         #expect(controller.pasteAccessStatus == .denied)
 
-        // When not granted, requestPasteAccess asks system and falls back to opening System Settings.
+        // When not granted, requestPasteAccess asks system, opens System Settings,
+        // and starts PermissionMonitor polling (.waitingForGrant).
         #expect(!controller.requestPasteAccess())
         #expect(requestCount == 1)
         #expect(openedURLs == [AccessPane.current.settingsURL])
-        #expect(controller.pasteAccessStatus == .denied)
+        #expect(!controller.pasteAccess)
+        #expect(controller.pasteAccessStatus == .waitingForGrant)
+        #expect(controller.permissionMonitor.isPolling)
 
         // After user enables permission in System Settings, refresh updates status to .granted.
         granted = true

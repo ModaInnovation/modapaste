@@ -127,6 +127,61 @@ enum ClipboardClassifier {
         return nil
     }
 
+    struct ColorFormats: Equatable, Sendable {
+        let hex: String
+        let rgb: String
+        let hsl: String
+    }
+
+    static func colorFormats(fromHex hex: String) -> ColorFormats? {
+        guard let color = nsColor(fromHex: hex)?.usingColorSpace(.sRGB) else {
+            return nil
+        }
+        let r = Int((color.redComponent * 255).rounded())
+        let g = Int((color.greenComponent * 255).rounded())
+        let b = Int((color.blueComponent * 255).rounded())
+        let a = Double(color.alphaComponent)
+
+        let rf = Double(r) / 255.0
+        let gf = Double(g) / 255.0
+        let bf = Double(b) / 255.0
+        let maxC = max(rf, gf, bf)
+        let minC = min(rf, gf, bf)
+        let delta = maxC - minC
+        let l = (maxC + minC) / 2.0
+        var h = 0.0
+        var s = 0.0
+        if delta > 0.00001 {
+            s = l > 0.5 ? delta / (2.0 - maxC - minC) : delta / (maxC + minC)
+            if maxC == rf {
+                h = ((gf - bf) / delta) + (gf < bf ? 6.0 : 0.0)
+            } else if maxC == gf {
+                h = ((bf - rf) / delta) + 2.0
+            } else {
+                h = ((rf - gf) / delta) + 4.0
+            }
+            h *= 60.0
+        }
+        let hInt = Int(h.rounded()) % 360
+        let sInt = Int((s * 100.0).rounded())
+        let lInt = Int((l * 100.0).rounded())
+
+        let cleanHex = hex.uppercased().hasPrefix("#") ? hex.uppercased() : "#\(hex.uppercased())"
+        if a < 0.999 {
+            let alphaText = String(format: "%.2f", a)
+            return ColorFormats(
+                hex: cleanHex,
+                rgb: "rgba(\(r), \(g), \(b), \(alphaText))",
+                hsl: "hsla(\(hInt), \(sInt)%, \(lInt)%, \(alphaText))"
+            )
+        }
+        return ColorFormats(
+            hex: cleanHex,
+            rgb: "rgb(\(r), \(g), \(b))",
+            hsl: "hsl(\(hInt), \(sInt)%, \(lInt)%)"
+        )
+    }
+
     static func nsColor(fromHex hex: String) -> NSColor? {
         let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "#", with: "")
