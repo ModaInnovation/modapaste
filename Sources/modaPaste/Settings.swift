@@ -1,6 +1,7 @@
 import AppKit
 import ModaAppCore
 import ModaDesign
+import ModaDiagnostics
 import ModaHotKey
 import ModaPermissions
 import ModaUpdate
@@ -67,7 +68,7 @@ struct SettingsView: View {
                     hotKeys: controller.hotKeys
                 )
             case .general:
-                GeneralPreferences(loginItem: controller.loginItem)
+                GeneralPreferences(controller: controller, loginItem: controller.loginItem)
             case .updates:
                 ModaUpdateView(
                     productSuffix: "Paste",
@@ -175,6 +176,7 @@ private struct ClipboardPreferences: View {
 }
 
 private struct GeneralPreferences: View {
+    @ObservedObject var controller: PasteController
     @ObservedObject var loginItem: LoginItemController
     @Bindable private var appLocale = ModaLocale.shared
 
@@ -217,6 +219,14 @@ private struct GeneralPreferences: View {
                 .fixedSize()
             }
         }
+
+        ModaDiagnosticsSection(
+            config: PasteDiagnostics.feedbackConfig,
+            center: controller.diagnostics,
+            extraSectionsProvider: {
+                controller.diagnosticContributor().diagnosticSections()
+            }
+        )
         .onAppear { loginItem.refresh() }
     }
 }
