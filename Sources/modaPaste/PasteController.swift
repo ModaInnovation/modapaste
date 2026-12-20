@@ -113,6 +113,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         library.stop()
+        library.cleanupSessionStorage()
         hotKeys.stop()
         NotificationCenter.default.removeObserver(self)
     }
@@ -209,7 +210,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
                     self?.hotKeys.cancelRecording()
                 }
             ) {
-                SettingsView(controller: self).appLocale()
+                SettingsView(controller: self).appLocale().modaAppearance()
             }
         }
         settings?.present()
@@ -224,8 +225,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         library.isPaused.toggle()
     }
 
-    func paste(_ item: PasteItem) {
-        library.copy(item)
+    func paste(_ item: PasteItem, plainTextOnly: Bool = false) {
+        library.copy(item, plainTextOnly: plainTextOnly)
         closePanel()
         guard let targetApp else { return }
         refreshPasteAccess()
@@ -283,12 +284,15 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func makePanel() -> PastePanel? {
-        let host = NSHostingView(rootView: PastePanelView(controller: self, library: library, hotKeys: hotKeys).appLocale())
+        let host = NSHostingView(
+            rootView: PastePanelView(controller: self, library: library, hotKeys: hotKeys)
+                .appLocale()
+                .modaAppearance()
+        )
         host.sizingOptions = []
         let panel = PastePanel(contentRect: CGRect(origin: .zero, size: PastePanel.preferredSize),
                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .floating
-        panel.appearance = NSAppearance(named: .aqua)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true

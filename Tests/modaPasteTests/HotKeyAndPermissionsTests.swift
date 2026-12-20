@@ -94,7 +94,7 @@ struct HotKeyAndPermissionsTests {
 
     @MainActor
     @Test("PasteController links PostEventAccess status, refresh, request, and Settings fallback")
-    func pasteControllerPermissionFlow() {
+    func pasteControllerPermissionFlow() throws {
         var granted = false
         var requestCount = 0
         var openedURLs: [URL] = []
@@ -103,7 +103,13 @@ struct HotKeyAndPermissionsTests {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("modapaste-perm-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = try HistoryStore(directoryURL: tempDir, inMemory: true)
+
         let controller = PasteController(
+            library: ClipboardLibrary(defaults: defaults, store: store),
             hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: MockHotKeyBackend()),
             postEventPreflight: { granted },
             postEventRequest: {
@@ -117,13 +123,13 @@ struct HotKeyAndPermissionsTests {
         )
 
         #expect(!controller.pasteAccess)
-        #expect(controller.pasteAccessStatus == .notGranted)
+        #expect(controller.pasteAccessStatus == .denied)
 
         // When not granted, requestPasteAccess asks system and falls back to opening System Settings.
         #expect(!controller.requestPasteAccess())
         #expect(requestCount == 1)
         #expect(openedURLs == [AccessPane.current.settingsURL])
-        #expect(controller.pasteAccessStatus == .notGranted)
+        #expect(controller.pasteAccessStatus == .denied)
 
         // After user enables permission in System Settings, refresh updates status to .granted.
         granted = true

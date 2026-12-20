@@ -64,9 +64,10 @@ struct Segment: View {
             .frame(maxWidth: .infinity, minHeight: 30)
             .background {
                 if selected {
-                    Capsule().fill(.white).shadow(color: .black.opacity(0.09), radius: 2, y: 1)
+                    Capsule().fill(ModaTheme.card)
+                        .overlay(Capsule().strokeBorder(ModaTheme.line, lineWidth: 0.5))
                 } else if hovered {
-                    Capsule().fill(.white.opacity(0.55))
+                    Capsule().fill(ModaTheme.card.opacity(0.55))
                 }
             }
             .contentShape(Capsule())

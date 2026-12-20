@@ -39,7 +39,9 @@ struct DiagnosticsTests {
             .appendingPathComponent("modapaste-diag-test-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let library = ClipboardLibrary(defaults: defaults)
+        let storeDir = tempDir.appendingPathComponent("store", isDirectory: true)
+        let store = try HistoryStore(directoryURL: storeDir, inMemory: false)
+        let library = ClipboardLibrary(defaults: defaults, store: store)
         library.capacity = 100
         library.persistsHistory = true
         library.isPaused = true
@@ -48,25 +50,29 @@ struct DiagnosticsTests {
         let secretPath = "/Users/alice/Private/bank-statement.pdf"
         let secretLink = "https://internal.example.com/reset?token=secret_reset_token_42"
         let secretImageBytes = Data("FAKE_PNG_IMAGE_PAYLOAD_SECRET".utf8)
+        let secretImageHash = ClipboardClassifier.sha256Hex(kind: .image, payload: secretImageBytes)
+        let secretImagePath = "blobs/\(secretImageHash).png"
+        try store.writeBlob(data: secretImageBytes, relativePath: secretImagePath)
 
         library.add(PasteItem(
             kind: .text,
             text: "\(secretText) \(secretPath)",
-            isPinned: true,
-            sourceApp: "1Password"
+            sourceApp: "1Password",
+            isPinned: true
         ))
         library.add(PasteItem(
             kind: .link,
             text: secretLink,
-            isPinned: false,
-            sourceApp: "Safari"
+            sourceApp: "Safari",
+            isPinned: false
         ))
         library.add(PasteItem(
             kind: .image,
+            contentHash: secretImageHash,
             text: "",
-            imageData: secretImageBytes,
-            isPinned: false,
-            sourceApp: "Preview"
+            imageBlobPath: secretImagePath,
+            sourceApp: "Preview",
+            isPinned: false
         ))
 
         var granted = false
@@ -143,7 +149,7 @@ struct DiagnosticsTests {
 
     @MainActor
     @Test("PasteController records hotkey and auto-paste failures and exposes expected FeedbackConfig")
-    func controllerRecordsFailuresAndFeedbackConfig() {
+    func controllerRecordsFailuresAndFeedbackConfig() throws {
         let suiteName = "modaPaste.tests.diagnostics.events.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -156,9 +162,13 @@ struct DiagnosticsTests {
         backend.failure = .reservedBySystem
         let hotKeys = PasteHotKeyAction.makeCenter(defaults: defaults, backend: backend)
         let diagnostics = DiagnosticCenter(directoryURL: tempDir, appName: "modaPaste")
+        let store = try HistoryStore(
+            directoryURL: tempDir.appendingPathComponent("store", isDirectory: true),
+            inMemory: true
+        )
 
         let controller = PasteController(
-            library: ClipboardLibrary(defaults: defaults),
+            library: ClipboardLibrary(defaults: defaults, store: store),
             hotKeys: hotKeys,
             diagnostics: diagnostics,
             postEventPreflight: { true },

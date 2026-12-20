@@ -1,5 +1,4 @@
 import AppKit
-import ImageIO
 import ModaAppCore
 import ModaDesign
 import ModaHotKey
@@ -58,7 +57,7 @@ struct PastePanelView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(.white)
+                .background(Color.clear)
                 .onChange(of: selectedID) {
                     if let selectedID { scroll.scrollTo(selectedID) }
                 }
@@ -72,10 +71,24 @@ struct PastePanelView: View {
             Divider()
             footer(count: results.count)
         }
-        .background(ModaTheme.canvas).foregroundStyle(ModaTheme.ink).tint(ModaTheme.accent)
-        .clipShape(RoundedRectangle(cornerRadius: 19))
-        .overlay(RoundedRectangle(cornerRadius: 19).strokeBorder(ModaTheme.line, lineWidth: 1))
-        .preferredColorScheme(.light)
+        .background {
+            ZStack {
+                ModaVisualEffectView(
+                    material: .popover,
+                    blendingMode: .behindWindow,
+                    state: .active,
+                    cornerRadius: 19
+                )
+                ModaTheme.canvas.opacity(0.55)
+            }
+        }
+        .foregroundStyle(ModaTheme.ink)
+        .tint(ModaTheme.accent)
+        .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 19, style: .continuous)
+                .strokeBorder(ModaTheme.line, lineWidth: 1)
+        )
         .onAppear { searching = true }
         .onKeyPress(keys: [.upArrow, .downArrow]) { key in
             // 中文输入法组词时，方向键交给候选框。
@@ -126,7 +139,10 @@ struct PastePanelView: View {
                 .onSubmit {
                     // 文本框可能复用上次渲染的提交回调，回车时再读取选中项。
                     let results = matches
-                    if let index = selectedIndex(in: results) { controller.paste(results[index]) }
+                    if let index = selectedIndex(in: results) {
+                        let plainTextOnly = NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false
+                        controller.paste(results[index], plainTextOnly: plainTextOnly)
+                    }
                 }
             if !controller.query.isEmpty {
                 IconAction(title: tr("清除搜索", "Clear search"), symbol: "xmark.circle.fill") {
@@ -136,8 +152,11 @@ struct PastePanelView: View {
         }
         .font(.system(size: 15))
         .padding(.horizontal, 12).frame(height: 40)
-        .background(.white, in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(searching ? ModaTheme.accent.opacity(0.48) : ModaTheme.line))
+        .background(ModaTheme.card, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(searching ? ModaTheme.accent.opacity(0.48) : ModaTheme.line)
+        )
         .padding(.horizontal, 15)
     }
 
@@ -177,11 +196,11 @@ struct PastePanelView: View {
                 Image(nsImage: PasteAssets.appIcon).resizable().frame(width: 74, height: 74).accessibilityHidden(true)
                 Text(tr("还没有剪贴板记录", "No clipboard history yet")).font(.headline)
                 if let combo = hotKeys.bindings[.togglePanel] {
-                    Text(tr("复制文本、链接或图片后，按 \(combo.display) 在这里查看。",
-                            "Copy text, a link or an image, then press \(combo.display) to see it here."))
+                    Text(tr("复制文本、链接、文件或图片后，按 \(combo.display) 在这里查看。",
+                            "Copy text, a link, a file or an image, then press \(combo.display) to see it here."))
                 } else {
-                    Text(tr("复制文本、链接或图片后，点击菜单栏图标在这里查看。",
-                            "Copy text, a link or an image, then click the menu bar icon to see it here."))
+                    Text(tr("复制文本、链接、文件或图片后，点击菜单栏图标在这里查看。",
+                            "Copy text, a link, a file or an image, then click the menu bar icon to see it here."))
                 }
             }
         }
@@ -214,7 +233,7 @@ private struct PasteRow: View {
     let controller: PasteController
     let library: ClipboardLibrary
     @ViewState private var hovered = false
-    @ViewState private var preview: ImagePreview?
+    @ViewState private var thumbnailImage: NSImage?
 
     private var pinTitle: String { item.isPinned ? tr("取消置顶", "Unpin") : tr("置顶", "Pin") }
 
@@ -225,12 +244,17 @@ private struct PasteRow: View {
                     thumbnail
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 7) {
-                            Text(verbatim: item.kind == .image ? item.title : item.preview)
+                            Text(verbatim: item.kind == .image || item.kind == .file ? item.title : item.preview)
                                 .font(.system(size: 14, weight: .medium))
                                 .lineLimit(2).multilineTextAlignment(.leading)
-                            if let preview {
-                                Text(verbatim: preview.dimensions)
+                            if item.kind == .image, let dimensions = item.dimensionsLabel {
+                                Text(verbatim: dimensions)
                                     .font(.system(size: 12)).foregroundStyle(ModaTheme.quiet)
+                            } else if item.kind == .color, let hex = item.colorHex,
+                                      hex.caseInsensitiveCompare(item.preview) != .orderedSame {
+                                Text(verbatim: hex)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(ModaTheme.quiet)
                             }
                         }
                         HStack(spacing: 5) {
@@ -238,7 +262,7 @@ private struct PasteRow: View {
                                 Text(verbatim: app)
                                 Text("·")
                             }
-                            Text(item.createdAt, format: .relative(presentation: .named, unitsStyle: .abbreviated))
+                            Text(item.lastUsedAt, format: .relative(presentation: .named, unitsStyle: .abbreviated))
                         }
                         .lineLimit(1).font(.system(size: 12)).foregroundStyle(ModaTheme.quiet)
                     }
@@ -255,16 +279,24 @@ private struct PasteRow: View {
             .padding(.trailing, 8)
         }
         .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.well : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(selected ? ModaTheme.selectedBorder : .clear))
+                    in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(selected ? ModaTheme.selectedBorder : .clear)
+        )
         .onHover { hovered = $0 }
-        .task(id: item.id) {
-            guard preview == nil, item.kind == .image, let data = item.imageData else { return }
-            let image = await Task.detached(priority: .userInitiated) { ImagePreview(data: data) }.value
-            if !Task.isCancelled { preview = image }
+        .task(id: "\(library.persistsHistory)-\(item.thumbBlobPath ?? item.imageBlobPath ?? item.id.uuidString)") {
+            guard item.kind == .image else { return }
+            let loaded = await library.thumbnailCache.loadThumbnail(for: item, store: library.activeStore)
+            if !Task.isCancelled { thumbnailImage = loaded }
         }
         .contextMenu {
             Button(tr("粘贴", "Paste"), systemImage: "doc.on.clipboard") { controller.paste(item) }
+            if item.richBlobPath != nil {
+                Button(tr("粘贴纯文本", "Paste Plain Text"), systemImage: "text.alignleft") {
+                    controller.paste(item, plainTextOnly: true)
+                }
+            }
             Button(pinTitle, systemImage: item.isPinned ? "pin.slash" : "pin") { library.togglePin(item) }
             Divider()
             Button(tr("删除", "Delete"), systemImage: "trash", role: .destructive) { library.remove(item) }
@@ -272,41 +304,60 @@ private struct PasteRow: View {
     }
 
     @ViewBuilder private var thumbnail: some View {
-        if item.kind == .image {
+        switch item.kind {
+        case .image:
             ZStack {
-                if let preview {
-                    Image(decorative: preview.image, scale: 2).resizable().scaledToFit()
+                if let thumbnailImage {
+                    Image(nsImage: thumbnailImage).resizable().scaledToFit()
                 } else {
                     Image(systemName: item.kind.symbol).foregroundStyle(ModaTheme.quiet)
                 }
             }
             .frame(width: 82, height: 54)
-            .background(ModaTheme.well).clipShape(RoundedRectangle(cornerRadius: 8))
-        } else {
+            .background(ModaTheme.well)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        case .color:
+            let swatch = item.colorHex.flatMap(ClipboardClassifier.nsColor(fromHex:)).map { Color(nsColor: $0) }
+            ZStack {
+                if let swatch {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(swatch)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(ModaTheme.line, lineWidth: 1)
+                        )
+                } else {
+                    Image(systemName: item.kind.symbol)
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(selected ? ModaTheme.accent : ModaTheme.quiet)
+                        .frame(width: 36, height: 36)
+                        .background(ModaTheme.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+            .frame(width: 36, height: 36)
+        case .file:
+            if item.filePaths.count == 1,
+               FileManager.default.fileExists(atPath: item.filePaths[0]) {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: item.filePaths[0]))
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 34, height: 34)
+                    .frame(width: 36, height: 36)
+            } else {
+                Image(systemName: item.filePaths.count > 1 ? "doc.on.doc" : item.kind.symbol)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(selected ? ModaTheme.accent : ModaTheme.quiet)
+                    .frame(width: 36, height: 36)
+                    .background(selected ? ModaTheme.selectedFill : ModaTheme.well,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        case .link, .text:
             Image(systemName: item.kind.symbol)
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(item.kind == .link || selected ? ModaTheme.accent : ModaTheme.quiet)
                 .frame(width: 36, height: 36)
                 .background(item.kind == .link || selected ? ModaTheme.selectedFill : ModaTheme.well,
-                            in: RoundedRectangle(cornerRadius: 10))
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-    }
-}
-
-private struct ImagePreview {
-    let image: CGImage
-    let dimensions: String
-
-    init?(data: Data) {
-        let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                       kCGImageSourceThumbnailMaxPixelSize: 164,
-                       kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = info[kCGImagePropertyPixelWidth] as? Int,
-              let height = info[kCGImagePropertyPixelHeight] as? Int,
-              let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
-        image = pixels
-        dimensions = "\(width) × \(height)"
     }
 }

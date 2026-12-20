@@ -4,17 +4,36 @@ import Foundation
 
 @MainActor
 final class ClipboardLibrary: ObservableObject {
-    @Published private(set) var items: [PasteItem] = []
+    @Published private(set) var items: [PasteItem] = [] {
+        didSet {
+            libraryVersion &+= 1
+        }
+    }
     @Published var isPaused: Bool {
         didSet {
             defaults.set(isPaused, forKey: Keys.paused)
+            if !isPaused {
+                lastChangeCount = pasteboard.changeCount
+            }
         }
     }
     @Published var persistsHistory: Bool {
         didSet {
+            guard oldValue != persistsHistory else { return }
             defaults.set(persistsHistory, forKey: Keys.persistsHistory)
-            if persistsHistory { save() }
-            else { defaults.removeObject(forKey: Keys.history) }
+            if persistsHistory {
+                let blobPaths = items.flatMap(\.blobPaths)
+                sessionStore.copyBlobs(relativePaths: blobPaths, to: store)
+                store.replaceAll(with: items)
+                sessionStore.clearAll()
+            } else {
+                let blobPaths = items.flatMap(\.blobPaths)
+                store.copyBlobs(relativePaths: blobPaths, to: sessionStore)
+                defaults.removeObject(forKey: Keys.history)
+                store.clearAll()
+            }
+            libraryVersion &+= 1
+            invalidateSearchCache()
         }
     }
     @Published var capacity: Int {
@@ -26,36 +45,97 @@ final class ClipboardLibrary: ObservableObject {
             }
             defaults.set(capacity, forKey: Keys.capacity)
             trim()
-            save()
+        }
+    }
+    @Published var filterSensitiveContent: Bool {
+        didSet {
+            defaults.set(filterSensitiveContent, forKey: Keys.filterSensitiveContent)
+        }
+    }
+    @Published var ignoredBundleIDs: [String] {
+        didSet {
+            let normalized = Self.normalizeBundleIDs(ignoredBundleIDs)
+            if normalized != ignoredBundleIDs {
+                ignoredBundleIDs = normalized
+                return
+            }
+            defaults.set(ignoredBundleIDs, forKey: Keys.ignoredBundleIDs)
         }
     }
 
     private enum Keys {
-        static let history = "modaPaste.history"
+        static let history = LegacyHistoryMigrator.legacyHistoryKey
         static let paused = "modaPaste.paused"
         static let persistsHistory = "modaPaste.persistsHistory"
         static let capacity = "modaPaste.capacity"
+        static let filterSensitiveContent = "modaPaste.filterSensitiveContent"
+        static let ignoredBundleIDs = "modaPaste.ignoredBundleIDs"
+    }
+
+    private struct SearchCacheKey: Equatable {
+        let query: String
+        let filter: PasteFilter
+        let version: Int
+        let persistsHistory: Bool
+    }
+
+    let store: HistoryStore
+    let sessionStore: HistoryStore
+    let ingestWorker: ClipboardIngestWorker
+    let thumbnailCache: ThumbnailCache
+
+    var activeStore: HistoryStore {
+        persistsHistory ? store : sessionStore
     }
 
     private let defaults: UserDefaults
-    private let pasteboard = NSPasteboard.general
+    private let pasteboard: NSPasteboard
     private var poller: Timer?
-    private var lastChangeCount = NSPasteboard.general.changeCount
+    private var lastChangeCount: Int
+    private var libraryVersion: Int = 0
+    private var cachedSearchKey: SearchCacheKey?
+    private var cachedSearchResults: [PasteItem] = []
 
-    init(defaults: UserDefaults = .standard) {
+    init(
+        defaults: UserDefaults = .standard,
+        store: HistoryStore? = nil,
+        sessionStore: HistoryStore? = nil,
+        pasteboard: NSPasteboard = .general
+    ) {
         self.defaults = defaults
+        self.store = store ?? HistoryStore.defaultStore()
+        self.sessionStore = sessionStore ?? HistoryStore.makeSessionStore()
+        self.ingestWorker = ClipboardIngestWorker(store: self.store)
+        self.thumbnailCache = ThumbnailCache()
+        self.pasteboard = pasteboard
+        self.lastChangeCount = pasteboard.changeCount
+
         isPaused = defaults.bool(forKey: Keys.paused)
         persistsHistory = defaults.object(forKey: Keys.persistsHistory) as? Bool ?? true
-        capacity = defaults.object(forKey: Keys.capacity) as? Int ?? 200
-        load()
+        capacity = min(max(defaults.object(forKey: Keys.capacity) as? Int ?? 200, 20), 500)
+        filterSensitiveContent = defaults.object(forKey: Keys.filterSensitiveContent) as? Bool ?? true
+        ignoredBundleIDs = Self.normalizeBundleIDs(defaults.stringArray(forKey: Keys.ignoredBundleIDs) ?? [])
+
+        if persistsHistory {
+            LegacyHistoryMigrator.migrateIfNeeded(from: defaults, into: self.store)
+            items = self.store.loadAll()
+            trim()
+        }
+    }
+
+    var pollerTolerance: TimeInterval? {
+        poller?.tolerance
     }
 
     func start() {
         guard poller == nil else { return }
         lastChangeCount = pasteboard.changeCount
-        poller = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.captureIfNeeded() }
+        let timer = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.pollOnce() }
         }
+        timer.tolerance = 0.15
+        RunLoop.main.add(timer, forMode: .common)
+        poller = timer
     }
 
     func stop() {
@@ -63,102 +143,274 @@ final class ClipboardLibrary: ObservableObject {
         poller = nil
     }
 
+    func cleanupSessionStorage() {
+        sessionStore.clearAll()
+        sessionStore.close()
+        sessionStore.destroyEphemeralDirectory()
+    }
+
     func filtered(query: String, filter: PasteFilter) -> [PasteItem] {
-        items.filter { item in
-            let passesFilter: Bool
-            switch filter {
-            case .all: passesFilter = true
-            case .pinned: passesFilter = item.isPinned
-            case .text: passesFilter = item.kind == .text
-            case .links: passesFilter = item.kind == .link
-            case .images: passesFilter = item.kind == .image
-            }
-            return passesFilter && item.matches(query)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return items.filter { Self.matchesFilter($0, filter: filter) }
         }
+
+        let key = SearchCacheKey(
+            query: trimmed,
+            filter: filter,
+            version: libraryVersion,
+            persistsHistory: persistsHistory
+        )
+        if cachedSearchKey == key {
+            return cachedSearchResults
+        }
+
+        let results: [PasteItem]
+        if persistsHistory {
+            results = store.search(query: trimmed, filter: filter)
+        } else {
+            results = items.filter { Self.matchesFilter($0, filter: filter) && $0.matches(trimmed) }
+        }
+        cachedSearchKey = key
+        cachedSearchResults = results
+        return results
     }
 
     func togglePin(_ item: PasteItem) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items[index].isPinned.toggle()
-        reorderPinnedItem(at: index)
-        save()
+        let newState = !items[index].isPinned
+        items[index].isPinned = newState
+        if persistsHistory {
+            store.setPinned(id: item.id, isPinned: newState)
+        }
+        sortItems()
     }
 
     func remove(_ item: PasteItem) {
         items.removeAll { $0.id == item.id }
-        save()
+        if persistsHistory {
+            let removed = store.remove(id: item.id)
+            thumbnailCache.evict(paths: removed)
+        } else {
+            let remainingRefs = Set(items.flatMap(\.blobPaths))
+            let removed = item.blobPaths.filter { !remainingRefs.contains($0) }
+            sessionStore.deleteUnreferencedBlobs(relativePaths: removed, keeping: remainingRefs)
+            thumbnailCache.evict(paths: removed)
+        }
     }
 
     func clearUnpinned() {
+        let removedItems = items.filter { !$0.isPinned }
         items.removeAll { !$0.isPinned }
-        save()
+        if persistsHistory {
+            let removed = store.clearUnpinned()
+            thumbnailCache.evict(paths: removed)
+        } else {
+            let remainingRefs = Set(items.flatMap(\.blobPaths))
+            let removed = removedItems.flatMap(\.blobPaths).filter { !remainingRefs.contains($0) }
+            sessionStore.deleteUnreferencedBlobs(relativePaths: removed, keeping: remainingRefs)
+            thumbnailCache.evict(paths: removed)
+        }
     }
 
     func clearAll() {
         items.removeAll()
-        save()
+        if persistsHistory {
+            store.clearAll()
+        } else {
+            sessionStore.clearAll()
+        }
+        thumbnailCache.evictAll()
     }
 
-    func copy(_ item: PasteItem) {
-        item.write(to: pasteboard)
+    @discardableResult
+    func copy(_ item: PasteItem, plainTextOnly: Bool = false) -> Bool {
+        let wrote = item.write(
+            to: pasteboard,
+            blobURLResolver: activeStore.blobURL(for:),
+            plainTextOnly: plainTextOnly
+        )
+        guard wrote else { return false }
         lastChangeCount = pasteboard.changeCount
         touch(item)
+        return true
     }
 
-    private func captureIfNeeded() {
+    func addIgnoredBundleID(_ bundleID: String) {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !ignoredBundleIDs.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            ignoredBundleIDs.append(trimmed)
+        }
+    }
+
+    func removeIgnoredBundleID(_ bundleID: String) {
+        ignoredBundleIDs.removeAll { $0.caseInsensitiveCompare(bundleID) == .orderedSame }
+    }
+
+    @discardableResult
+    func captureFromPasteboard(
+        _ targetPasteboard: NSPasteboard,
+        frontmostApp: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
+        capturedAt: Date = .now
+    ) async -> PasteItem? {
+        guard let payload = PasteboardReader.readPayload(
+            from: targetPasteboard,
+            filterSensitiveContent: filterSensitiveContent,
+            customIgnoredBundleIDs: Set(ignoredBundleIDs),
+            frontmostApp: frontmostApp,
+            capturedAt: capturedAt
+        ) else {
+            return nil
+        }
+        let targetStore = activeStore
+        guard let item = await ingestWorker.ingest(payload, into: targetStore) else {
+            return nil
+        }
+        guard !isPaused else {
+            if targetStore !== activeStore || !items.contains(where: { $0.contentHash == item.contentHash }) {
+                targetStore.deleteUnreferencedBlobs(relativePaths: item.blobPaths, keeping: Set(items.flatMap(\.blobPaths)))
+            }
+            return nil
+        }
+        migrateBlobsIfStoreChanged(for: item, writtenTo: targetStore)
+        add(item)
+        return item
+    }
+
+    func pollOnce() {
         guard !isPaused, pasteboard.changeCount != lastChangeCount else { return }
         lastChangeCount = pasteboard.changeCount
-        guard let item = PasteItem.from(pasteboard: pasteboard,
-                                        sourceApp: NSWorkspace.shared.frontmostApplication?.localizedName) else { return }
-        add(item)
+        guard let payload = PasteboardReader.readPayload(
+            from: pasteboard,
+            filterSensitiveContent: filterSensitiveContent,
+            customIgnoredBundleIDs: Set(ignoredBundleIDs)
+        ) else {
+            return
+        }
+        let worker = ingestWorker
+        let targetStore = activeStore
+        Task { [weak self] in
+            guard let item = await worker.ingest(payload, into: targetStore) else { return }
+            guard let self else { return }
+            guard !self.isPaused else {
+                targetStore.deleteUnreferencedBlobs(
+                    relativePaths: item.blobPaths,
+                    keeping: Set(self.items.flatMap(\.blobPaths))
+                )
+                return
+            }
+            self.migrateBlobsIfStoreChanged(for: item, writtenTo: targetStore)
+            self.add(item)
+        }
     }
 
     func add(_ item: PasteItem) {
-        guard !item.fingerprint.isEmpty else { return }
-        if let existing = items.firstIndex(where: { $0.fingerprint == item.fingerprint }) {
-            var updated = items.remove(at: existing)
-            updated.createdAt = item.createdAt
-            updated.sourceApp = item.sourceApp ?? updated.sourceApp
-            items.insert(updated, at: 0)
+        guard !item.contentHash.isEmpty else { return }
+        let storedItem: PasteItem
+        if persistsHistory {
+            storedItem = store.upsert(item)
         } else {
-            items.insert(item, at: 0)
+            storedItem = item
         }
+
+        if let existing = items.firstIndex(where: { $0.id == storedItem.id || $0.contentHash == storedItem.contentHash }) {
+            if persistsHistory {
+                items[existing] = storedItem
+            } else {
+                var updated = items[existing]
+                updated.lastUsedAt = max(updated.lastUsedAt, item.lastUsedAt)
+                updated.sourceApp = item.sourceApp ?? updated.sourceApp
+                updated.sourceBundleID = item.sourceBundleID ?? updated.sourceBundleID
+                updated.richBlobPath = item.richBlobPath ?? updated.richBlobPath
+                updated.imageBlobPath = item.imageBlobPath ?? updated.imageBlobPath
+                updated.thumbBlobPath = item.thumbBlobPath ?? updated.thumbBlobPath
+                updated.pixelWidth = item.pixelWidth ?? updated.pixelWidth
+                updated.pixelHeight = item.pixelHeight ?? updated.pixelHeight
+                if !item.filePaths.isEmpty { updated.filePaths = item.filePaths }
+                updated.colorHex = item.colorHex ?? updated.colorHex
+                updated.isPinned = updated.isPinned || item.isPinned
+                items[existing] = updated
+            }
+        } else {
+            items.append(storedItem)
+        }
+
+        sortItems()
         trim()
-        save()
     }
 
-    private func touch(_ item: PasteItem) {
+    func touch(_ item: PasteItem, at date: Date = .now) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        var updated = items.remove(at: index)
-        updated.createdAt = .now
-        items.insert(updated, at: 0)
-        save()
+        items[index].lastUsedAt = date
+        if persistsHistory {
+            store.touch(id: item.id, at: date)
+        }
+        sortItems()
     }
 
-    private func reorderPinnedItem(at index: Int) {
-        guard items[index].isPinned else { return }
-        let item = items.remove(at: index)
-        let insertion = items.prefix { $0.isPinned }.count
-        items.insert(item, at: insertion)
+    private func migrateBlobsIfStoreChanged(for item: PasteItem, writtenTo targetStore: HistoryStore) {
+        let currentStore = activeStore
+        guard targetStore !== currentStore else { return }
+        targetStore.copyBlobs(relativePaths: item.blobPaths, to: currentStore)
+        if targetStore === sessionStore {
+            targetStore.deleteUnreferencedBlobs(relativePaths: item.blobPaths)
+        }
+    }
+
+    private func sortItems() {
+        items.sort(by: PasteItem.sortComparator)
     }
 
     private func trim() {
+        if persistsHistory {
+            let removed = store.trim(capacity: capacity)
+            if !removed.isEmpty {
+                thumbnailCache.evict(paths: removed)
+            }
+        }
         guard items.count > capacity else { return }
+        sortItems()
         let pinned = items.filter(\.isPinned)
-        let recent = items.filter { !$0.isPinned }.prefix(max(0, capacity - pinned.count))
-        items = pinned + recent
+        let recent = items.filter { !$0.isPinned }
+        let keepCount = max(0, capacity - pinned.count)
+        let dropped = recent.dropFirst(keepCount)
+        if !dropped.isEmpty && !persistsHistory {
+            let keptItems = pinned + recent.prefix(keepCount)
+            let remainingRefs = Set(keptItems.flatMap(\.blobPaths))
+            let removed = dropped.flatMap(\.blobPaths).filter { !remainingRefs.contains($0) }
+            sessionStore.deleteUnreferencedBlobs(relativePaths: removed, keeping: remainingRefs)
+            thumbnailCache.evict(paths: removed)
+        }
+        items = pinned + recent.prefix(keepCount)
     }
 
-    private func load() {
-        guard persistsHistory, let data = defaults.data(forKey: Keys.history),
-              let saved = try? JSONDecoder().decode([PasteItem].self, from: data) else { return }
-        items = saved
-        trim()
+    private func invalidateSearchCache() {
+        cachedSearchKey = nil
+        cachedSearchResults = []
     }
 
-    private func save() {
-        guard persistsHistory, let data = try? JSONEncoder().encode(items) else { return }
-        defaults.set(data, forKey: Keys.history)
+    private static func matchesFilter(_ item: PasteItem, filter: PasteFilter) -> Bool {
+        switch filter {
+        case .all: true
+        case .pinned: item.isPinned
+        case .text: item.kind == .text
+        case .links: item.kind == .link
+        case .images: item.kind == .image
+        }
     }
 
+    private static func normalizeBundleIDs(_ raw: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for entry in raw {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
 }
