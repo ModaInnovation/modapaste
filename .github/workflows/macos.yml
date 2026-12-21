@@ -17,17 +17,17 @@ permissions:
 jobs:
   ci:
     if: github.ref_type != 'tag' && github.event_name != 'release'
-    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@8bbe6a4f538b7f1146ccd46dd15c1953a1a03eee
+    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@7f8a25a6dbea0e69fa173e79890ca63fb060ab45
     with:
       build_mode: swiftpm
-      infra_ref: 8bbe6a4f538b7f1146ccd46dd15c1953a1a03eee
+      infra_ref: 7f8a25a6dbea0e69fa173e79890ca63fb060ab45
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository_id == '1502809902'
     permissions:
       contents: write
       actions: read
-    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@8bbe6a4f538b7f1146ccd46dd15c1953a1a03eee
+    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@7f8a25a6dbea0e69fa173e79890ca63fb060ab45
     with:
       build_mode: swiftpm
       keychain_base64_secret: MODAPASTE_KEYCHAIN_BASE64
@@ -36,7 +36,7 @@ jobs:
       signing_cert_sha256: '23:DC:B9:90:50:BF:10:DC:FB:6B:7E:0B:ED:64:41:15:18:7B:8E:05:3C:D6:95:FE:3A:AC:54:10:BF:4C:E8:87'
       require_signing_cert_sha256: true
       require_r2_upload: true
-      infra_ref: 8bbe6a4f538b7f1146ccd46dd15c1953a1a03eee
+      infra_ref: 7f8a25a6dbea0e69fa173e79890ca63fb060ab45
     secrets: inherit
 
   verify-downloads:
@@ -45,7 +45,7 @@ jobs:
     if: ${{ !cancelled() && (needs.release.result == 'success' || github.event_name == 'release') }}
     permissions:
       contents: read
-    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@8bbe6a4f538b7f1146ccd46dd15c1953a1a03eee
+    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@7f8a25a6dbea0e69fa173e79890ca63fb060ab45
     with:
       extra_download_urls: 'https://modainnovation.com/modapaste/download'
-      infra_ref: 8bbe6a4f538b7f1146ccd46dd15c1953a1a03eee
+      infra_ref: 7f8a25a6dbea0e69fa173e79890ca63fb060ab45
