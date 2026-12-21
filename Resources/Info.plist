@@ -21,7 +21,7 @@
     <key>SUAllowsAutomaticUpdates</key><true/>
     <key>SUEnableAutomaticChecks</key><true/>
     <key>SUEnableSystemProfiling</key><false/>
-    <key>SUFeedURL</key><string>https://github.com/ModaInnovation/modapaste/releases/latest/download/appcast.xml</string>
+    <key>SUFeedURL</key><string>https://modainnovation.com/modapaste/releases/latest/download/appcast.xml</string>
     <key>SUPublicEDKey</key><string>G4FpB9iaSkXmfck8pEVPznchq4lk6IkuYgaMvACzAzo=</string>
     <key>SURequireFeedBundleIdentifier</key><true/>
     <key>SURequireSignedFeed</key><true/>
