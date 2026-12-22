@@ -603,7 +603,12 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         revealSelection(fallbackIndex: index)
     }
 
+    /// 删除无法撤销，置顶记录需要先取消置顶。
     func delete(_ item: PasteItem) {
+        guard !item.isPinned else {
+            showWarningToast(tr("已置顶，请先取消置顶再删除", "Unpin this item before deleting it."))
+            return
+        }
         let index = currentMatches().firstIndex { $0.id == item.id }
         library.remove(item)
         revealSelection(fallbackIndex: index)

@@ -231,15 +231,18 @@ struct HUDKeyboardAndFlowTests {
         #expect(controller.query == "")
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Escape), modifiers: [], hasMarkedText: false))
 
-        // Delete top item via ⌘⌫ -> next item selected
+        // ⌘⌫ keeps a pinned item; once unpinned it is deleted and the next item is selected
         controller.selectedID = second.id
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Delete), modifiers: [.command], hasMarkedText: false))
+        #expect(controller.currentMatches().count == 3)
+        controller.togglePin(second)
+        #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Delete), modifiers: [.command], hasMarkedText: false))
         #expect(controller.currentMatches().count == 2)
-        #expect(controller.selectedID == third.id)
+        #expect(controller.selectedID == first.id)
 
         // ⌘C copies only without opening settings
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_ANSI_C), modifiers: [.command], hasMarkedText: false))
-        #expect(pb.string(forType: .string) == "Gamma")
+        #expect(pb.string(forType: .string) == "Alpha")
     }
 
     // MARK: - Dual-Mode Placement
@@ -431,8 +434,11 @@ struct HUDKeyboardAndFlowTests {
         controller.delete(items[3])
         #expect(controller.selectedID == items[4].id)
         // 删除其他行不改变当前选中项。
-        controller.delete(items[0])
+        controller.delete(items[1])
         #expect(controller.selectedID == items[4].id)
+        // 置顶记录要先取消置顶才能删除。
+        controller.delete(items[0])
+        #expect(library.items.contains { $0.id == items[0].id })
 
         let count = library.items.count
         #expect(controller.handleKeyCommand(

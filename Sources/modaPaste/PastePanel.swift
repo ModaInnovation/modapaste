@@ -793,8 +793,10 @@ private struct PasteRow: View {
         Button(role: .destructive) {
             controller.delete(item)
         } label: {
-            Label(tr("删除 (⌘⌫)", "Delete (⌘⌫)"), systemImage: "trash")
+            Label(item.isPinned ? tr("删除（请先取消置顶）", "Delete (unpin first)") : tr("删除 (⌘⌫)", "Delete (⌘⌫)"),
+                  systemImage: "trash")
         }
+        .disabled(item.isPinned)
     }
 }
 
