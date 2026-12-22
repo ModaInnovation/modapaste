@@ -77,6 +77,32 @@ final class PastePanel: ModaFloatingPanel {
         super.resignKey()
     }
 
+    /// 应用在面板打开时并不处于激活状态，编辑快捷键由面板直接交给当前输入框。
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: event) { return true }
+        let modifiers = event.modifierFlags.intersection(PasteKeyCommandResolver.relevantModifierMask)
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        let action: Selector
+        switch (modifiers, key) {
+        case ([.command], "x"): action = #selector(NSText.cut(_:))
+        case ([.command], "c"): action = #selector(NSText.copy(_:))
+        case ([.command], "v"): action = #selector(NSText.paste(_:))
+        case ([.command], "a"): action = #selector(NSText.selectAll(_:))
+        case ([.command], "z"): action = Selector(("undo:"))
+        case ([.command, .shift], "z"): action = Selector(("redo:"))
+        case ([.command], "w"):
+            dismiss()
+            return true
+        case ([.command], "q"):
+            // 面板浮在其他应用之上，⌘Q 不应悄悄退出 modaPaste 并停止记录。
+            return true
+        default:
+            return false
+        }
+        firstResponder?.tryToPerform(action, with: self)
+        return true
+    }
+
     func presentPanel() {
         show(makeKey: true)
         startKeyMonitorIfNeeded()
@@ -183,6 +209,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     private var settings: ModaSettingsWindow?
     private var onboardingWindow: NSWindow?
     private var targetApp: NSRunningApplication?
+    private var lastExternalApp: NSRunningApplication?
     private var pendingAutoPasteTask: Task<Void, Never>?
     private var lastInvocationSource: PanelInvocationSource = .hotkey
 
@@ -234,7 +261,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
         self.permissionMonitor = PermissionMonitor(
             kinds: [.postEvent],
-            activateAppOnGrant: true,
+            activateAppOnGrant: false,
             checker: { _ in ModaPermissionStatus(granted: postEventPreflight()) },
             requester: { _ in postEventRequest() },
             settingsOpener: { _ in openSettingsURL(AccessPane.current.settingsURL) }
@@ -242,11 +269,12 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
         super.init()
 
-        permissionMonitor.onStatusChanged = { [weak self] kind, _, newStatus in
+        permissionMonitor.onStatusChanged = { [weak self] kind, previous, newStatus in
             guard kind == .postEvent else { return }
             self?.pasteAccess = newStatus.isGranted
             if newStatus.isGranted {
                 self?.permissionBannerDismissed = false
+                if previous == .waitingForGrant { self?.pasteAccessGrantedWhileWaiting() }
             }
         }
         configureDiagnostics()
@@ -281,6 +309,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         diagnostics.info(category: "app", event: "launched")
         NSApp.setActivationPolicy(.accessory)
         makeStatusItem()
+        buildMainMenu()
         library.start()
         UpdateCenter.shared.onEvent = diagnostics.updateEventHandler()
         UpdateCenter.shared.start()
@@ -298,7 +327,18 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         center.addObserver(self, selector: #selector(updateWindowTitle),
                            name: ModaLocale.changedNotification, object: nil)
 
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(applicationDidActivate(_:)),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil
+        )
+
         presentOnboardingIfNeeded()
+    }
+
+    @objc private func applicationDidActivate(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app != .current else { return }
+        lastExternalApp = app
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -313,6 +353,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         hotKeys.stop()
         permissionMonitor.stopPolling()
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     @objc private func refreshSystemLocale() {
@@ -323,6 +364,30 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     @objc private func updateWindowTitle() {
         settings?.title = tr("modaPaste 设置", "modaPaste Settings")
         onboardingWindow?.title = tr("欢迎使用 modaPaste", "Welcome to modaPaste")
+        buildMainMenu()
+    }
+
+    private func buildMainMenu() {
+        let main = NSMenu()
+        let app = NSMenu(title: "modaPaste")
+        main.addItem(withTitle: app.title, action: nil, keyEquivalent: "").submenu = app
+        app.addItem(withTitle: tr("设置…", "Settings…"), action: #selector(showSettings), keyEquivalent: ",").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: tr("退出 modaPaste", "Quit modaPaste"), action: #selector(quit), keyEquivalent: "q").target = self
+
+        let edit = NSMenu(title: tr("编辑", "Edit"))
+        main.addItem(withTitle: edit.title, action: nil, keyEquivalent: "").submenu = edit
+        for (title, action, key) in [(tr("剪切", "Cut"), #selector(NSText.cut(_:)), "x"),
+                                     (tr("复制", "Copy"), #selector(NSText.copy(_:)), "c"),
+                                     (tr("粘贴", "Paste"), #selector(NSText.paste(_:)), "v"),
+                                     (tr("全选", "Select All"), #selector(NSText.selectAll(_:)), "a")] {
+            edit.addItem(withTitle: title, action: action, keyEquivalent: key)
+        }
+
+        let window = NSMenu(title: tr("窗口", "Window"))
+        main.addItem(withTitle: window.title, action: nil, keyEquivalent: "").submenu = window
+        window.addItem(withTitle: tr("关闭", "Close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        NSApp.mainMenu = main
     }
 
     private func makeStatusItem() {
@@ -389,10 +454,12 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     func showPanel(source: PanelInvocationSource) {
         lastInvocationSource = source
         guard let panel = panel ?? makePanel() else { return }
-        targetApp = NSWorkspace.shared.frontmostApplication
-        if targetApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
-            targetApp = nil
-        }
+        targetApp = Self.pasteTarget(
+            frontmost: NSWorkspace.shared.frontmostApplication,
+            current: .current,
+            lastExternal: lastExternalApp,
+            ownWindowVisible: hasVisibleWindow
+        )
         refreshPasteAccess()
         query = ""
         filter = .all
@@ -400,6 +467,21 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         searchFocusRequestTick &+= 1
         position(panel, source: source)
         panel.presentPanel()
+    }
+
+    private var hasVisibleWindow: Bool {
+        settings?.isVisible == true || onboardingWindow?.isVisible == true
+    }
+
+    /// 关闭设置或保存图片后，modaPaste 可能仍在前台但没有窗口，此时粘贴目标是上一个应用。
+    static func pasteTarget<App: Equatable>(
+        frontmost: App?,
+        current: App,
+        lastExternal: App?,
+        ownWindowVisible: Bool
+    ) -> App? {
+        guard frontmost == current else { return frontmost }
+        return ownWindowVisible ? nil : lastExternal
     }
 
     func togglePanel(source: PanelInvocationSource = .hotkey) {
@@ -445,7 +527,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             keyCode: event.keyCode,
             modifiers: event.modifierFlags,
             hasMarkedText: hasMarkedText,
-            searchFieldHasTextSelection: hasTextSelection
+            searchFieldHasTextSelection: hasTextSelection,
+            isRepeat: event.isARepeat
         )
     }
 
@@ -454,7 +537,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         keyCode: UInt16,
         modifiers: NSEvent.ModifierFlags,
         hasMarkedText: Bool,
-        searchFieldHasTextSelection: Bool = false
+        searchFieldHasTextSelection: Bool = false,
+        isRepeat: Bool = false
     ) -> Bool {
         let results = currentMatches()
         let currentIndex = selectedIndex(in: results)
@@ -468,6 +552,14 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             searchFieldHasTextSelection: searchFieldHasTextSelection
         ) else {
             return false
+        }
+
+        // 按住按键只连续移动，避免按住 ⌘⌫ 时连续删除多条记录。
+        if isRepeat {
+            switch action {
+            case .moveSelection, .cycleFilter: break
+            default: return true
+            }
         }
 
         switch action {
@@ -486,19 +578,10 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             copyOnly(item)
         case .togglePinSelected:
             guard let item = selectedItem(in: results) else { return false }
-            library.togglePin(item)
-            selectedID = item.id
+            togglePin(item)
         case .deleteSelected:
-            guard let index = currentIndex, results.indices.contains(index) else { return false }
-            let item = results[index]
-            library.remove(item)
-            let updated = currentMatches()
-            if updated.isEmpty {
-                selectedID = nil
-            } else {
-                let nextIndex = min(index, updated.count - 1)
-                selectedID = updated[nextIndex].id
-            }
+            guard let item = selectedItem(in: results) else { return false }
+            delete(item)
         case .cycleFilter(let forward):
             filter = filter.cycled(forward: forward)
             selectedID = currentMatches().first?.id
@@ -511,6 +594,28 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             showSettings()
         }
         return true
+    }
+
+    func togglePin(_ item: PasteItem) {
+        let index = currentMatches().firstIndex { $0.id == item.id }
+        library.togglePin(item)
+        selectedID = item.id
+        revealSelection(fallbackIndex: index)
+    }
+
+    func delete(_ item: PasteItem) {
+        let index = currentMatches().firstIndex { $0.id == item.id }
+        library.remove(item)
+        revealSelection(fallbackIndex: index)
+    }
+
+    /// 选中项仍在列表中时保持选中，否则选中原位置的相邻项，并滚动到可见处。
+    private func revealSelection(fallbackIndex: Int?) {
+        let results = currentMatches()
+        if !results.contains(where: { $0.id == selectedID }) {
+            selectedID = results.isEmpty ? nil : results[min(fallbackIndex ?? 0, results.count - 1)].id
+        }
+        lastKeyboardNavigationTick &+= 1
     }
 
     func togglePreview() {
@@ -629,10 +734,14 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     private func showCopyFailedToast() {
+        showWarningToast(tr("复制失败，请检查内容或文件", "Copy failed. Check the item or file."))
+    }
+
+    private func showWarningToast(_ message: String) {
         toastPresenter(
             ToastNotificationPayload(
                 symbol: "exclamationmark.triangle.fill",
-                message: tr("复制失败，请检查内容或文件", "Copy failed. Check the item or file."),
+                message: message,
                 tone: .warning,
                 actionTitle: nil,
                 duration: 1.8
@@ -705,24 +814,30 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         let urls = item.filePaths
             .filter { FileManager.default.fileExists(atPath: $0) }
             .map { URL(fileURLWithPath: $0) }
-        guard !urls.isEmpty else { return }
         closePanel()
+        guard !urls.isEmpty else {
+            showWarningToast(tr("文件已移动或删除", "The file was moved or deleted."))
+            return
+        }
         NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
     func saveImage(_ item: PasteItem) {
+        closePanel()
         guard item.kind == .image,
               let path = item.imageBlobPath,
               let sourceURL = library.activeStore.blobURL(for: path),
               FileManager.default.fileExists(atPath: sourceURL.path) else {
+            showWarningToast(tr("图片保存失败", "The image could not be saved."))
             return
         }
-        closePanel()
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "modaPaste-\(Int(item.createdAt.timeIntervalSince1970)).png"
         panel.canCreateDirectories = true
+        let previousApp = targetApp
         NSApp.activate(ignoringOtherApps: true)
+        defer { previousApp?.activate(options: []) }
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         let fm = FileManager.default
         let tempURL = destination.deletingLastPathComponent()
@@ -736,6 +851,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             }
         } catch {
             try? fm.removeItem(at: tempURL)
+            showWarningToast(tr("图片保存失败", "The image could not be saved."))
             diagnostics.error(
                 category: "paste",
                 event: "save_image_failed",
@@ -769,7 +885,10 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             showCopyFailedToast()
             return
         }
-        guard let targetPID else { return }
+        guard let targetPID else {
+            showCopiedManualPasteToast()
+            return
+        }
         refreshPasteAccess()
         guard pasteAccess else {
             diagnostics.warning(
@@ -782,8 +901,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
                     symbol: "doc.on.clipboard",
                     message: tr("已复制到剪贴板 · 按 ⌘V 粘贴", "Copied to clipboard · Press ⌘V to paste"),
                     tone: .info,
-                    actionTitle: tr("开启自动粘贴", "Enable Auto-Paste"),
-                    duration: 1.4
+                    actionTitle: tr("前往授权", "Grant Access"),
+                    duration: 3
                 ),
                 { [weak self] in
                     _ = self?.requestPasteAccess()
@@ -855,6 +974,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
                     "reason": failureReason,
                 ]
             )
+            showCopiedManualPasteToast()
         }
     }
 
@@ -880,6 +1000,24 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         return granted
     }
 
+    /// 只有存在可见窗口时才回到前台，否则会抢走焦点并让下一次粘贴失去目标应用。
+    private func pasteAccessGrantedWhileWaiting() {
+        guard !hasVisibleWindow else {
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        toastPresenter(
+            ToastNotificationPayload(
+                symbol: "checkmark.circle.fill",
+                message: tr("自动粘贴已开启", "Auto-paste is on"),
+                tone: .success,
+                actionTitle: nil,
+                duration: 1.8
+            ),
+            nil
+        )
+    }
+
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func makePanel() -> PastePanel? {
@@ -897,7 +1035,10 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
     private func statusButtonScreenFrame() -> CGRect? {
         guard let button = status?.button, let window = button.window else { return nil }
-        return window.convertToScreen(button.frame)
+        let frame = window.convertToScreen(button.frame)
+        // 图标被菜单栏整理工具隐藏时会移出屏幕，不能再作为锚点。
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        return NSScreen.screens.contains { $0.frame.contains(center) } ? frame : nil
     }
 
     private func position(_ panel: PastePanel, source: PanelInvocationSource) {

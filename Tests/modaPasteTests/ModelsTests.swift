@@ -19,6 +19,20 @@ struct ModelsTests {
         #expect(item.preview == "First line Second line")
     }
 
+    @Test("Long text previews are bounded and CRLF counts as one line break")
+    func longTextPreviewIsBounded() {
+        let limit = PasteItem.previewTextLimit
+        let long = PasteItem(kind: .text, text: String(repeating: "a", count: limit + 1))
+        #expect(long.previewText.count == limit)
+        #expect(long.isPreviewTruncated)
+        #expect(long.preview.count == 300)
+        #expect(long.text.count == limit + 1)
+        #expect(!PasteItem(kind: .text, text: String(repeating: "a", count: limit)).isPreviewTruncated)
+
+        #expect(PasteItem(kind: .text, text: "a\r\nb\nc\rd").lineCount == 4)
+        #expect(PasteItem(kind: .text, text: String(repeating: " ", count: 400) + "x").preview == "x")
+    }
+
     @Test("Pinned items stay in the searchable model")
     func pinnedItemsStayInTheSearchableModel() {
         let item = PasteItem(kind: .text, text: "Pinned note", isPinned: true)
@@ -45,7 +59,7 @@ struct ModelsTests {
         #expect(SettingsPage.updates.title == "Updates")
         #expect(PasteHotKeyAction.togglePanel.title == "Open clipboard history")
         #expect(PostEventAccess.guidance(appName: "modaPaste", pane: .accessibility).contains("Accessibility"))
-        #expect(PostEventAccess.guidance(appName: "modaPaste", pane: .protection).contains("System & App Protection Overrides"))
+        #expect(PostEventAccess.guidance(appName: "modaPaste", pane: .protection).contains("System & App Protection Override"))
 
         #expect(ModaTheme.registerBrandFont())
     }

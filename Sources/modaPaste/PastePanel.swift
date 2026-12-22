@@ -181,7 +181,7 @@ struct PastePanelView: View {
                 .foregroundStyle(searching ? ModaTheme.accentText : ModaTheme.textSecondary)
                 .accessibilityHidden(true)
 
-            TextField(tr("搜索内容或来源应用…", "Search content or source app…"), text: $controller.query)
+            TextField(tr("搜索内容或来源应用…", "Search content or app…"), text: $controller.query)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14.5))
                 .focused($searching)
@@ -257,7 +257,8 @@ struct PastePanelView: View {
                     )
             )
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help(tr("筛选类型 (Tab / ⇧Tab)", "Filter type (Tab / ⇧Tab)"))
@@ -326,8 +327,7 @@ struct PastePanelView: View {
                                         }
                                     },
                                     onTogglePin: {
-                                        library.togglePin(item)
-                                        controller.selectedID = item.id
+                                        controller.togglePin(item)
                                         searching = true
                                     }
                                 )
@@ -343,6 +343,9 @@ struct PastePanelView: View {
                         if let selectedID = controller.selectedID {
                             scroll.scrollTo(selectedID)
                         }
+                    }
+                    .onChange(of: controller.searchFocusRequestTick) {
+                        if let first = results.first { scroll.scrollTo(first.id, anchor: .top) }
                     }
                     .onChange(of: controller.query) {
                         if let first = results.first { scroll.scrollTo(first.id, anchor: .top) }
@@ -372,7 +375,7 @@ struct PastePanelView: View {
                     symbol: controller.filter.symbol,
                     title: controller.filter == .pinned
                         ? tr("还没有置顶的记录", "No pinned items yet")
-                        : tr("暂无\(controller.filter.title)记录", "No \(controller.filter.title.lowercased()) items"),
+                        : tr("暂无\(controller.filter.title)记录", "No \(controller.filter.title.lowercased()) yet"),
                     message: controller.filter == .pinned
                         ? tr("按 ⌘P 或点击行右侧图钉固定常用内容。", "Press ⌘P or click the pin icon to keep frequent items here.")
                         : nil,
@@ -429,7 +432,7 @@ struct PastePanelView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(ModaTheme.textTertiary)
 
-            Button(tr("开启权限", "Enable")) {
+            Button(tr("前往授权", "Grant Access")) {
                 _ = controller.requestPasteAccess()
             }
             .buttonStyle(.plain)
@@ -556,6 +559,7 @@ private struct PasteRow: View {
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         HStack(spacing: 8) {
             leadingVisual
+                .frame(width: 28)
 
             Text(verbatim: rowTitle)
                 .font(.system(size: 13, weight: selected ? .medium : .regular))
@@ -623,7 +627,8 @@ private struct PasteRow: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { controller.paste(item) }
         .accessibilityHint(tr("点击或按回车粘贴", "Click or press Return to paste"))
         .task(id: "\(library.persistsHistory)-\(item.thumbBlobPath ?? item.imageBlobPath ?? item.id.uuidString)") {
             guard item.kind == .image else { return }
@@ -786,7 +791,7 @@ private struct PasteRow: View {
         Divider()
 
         Button(role: .destructive) {
-            library.remove(item)
+            controller.delete(item)
         } label: {
             Label(tr("删除 (⌘⌫)", "Delete (⌘⌫)"), systemImage: "trash")
         }
@@ -802,7 +807,7 @@ private struct PreviewPane: View {
 
     @ViewState private var fullImage: NSImage?
     @ViewState private var imageByteSize: Int64?
-    @ViewState private var isLoadingImage = false
+    @ViewState private var loadedImageItemID: UUID?
     @ViewState private var fileMetadata: [String: (exists: Bool, size: Int64?)] = [:]
     @ViewState private var fileIcons: [String: NSImage] = [:]
     @ViewState private var sourceIcon: NSImage?
@@ -823,16 +828,15 @@ private struct PreviewPane: View {
                 .task(id: "\(library.persistsHistory)-\(item.id.uuidString)-\(item.imageBlobPath ?? "")") {
                     fullImage = nil
                     imageByteSize = nil
-                    isLoadingImage = false
+                    loadedImageItemID = nil
                     fileMetadata = [:]
                     fileIcons = [:]
                     if item.kind == .image {
-                        isLoadingImage = true
                         let loaded = await library.thumbnailCache.loadFullImage(for: item, store: library.activeStore)
                         if !Task.isCancelled {
                             fullImage = loaded.image
                             imageByteSize = loaded.byteSize
-                            isLoadingImage = false
+                            loadedImageItemID = item.id
                         }
                     } else if item.kind == .file {
                         let paths = item.filePaths
@@ -844,7 +848,9 @@ private struct PreviewPane: View {
                                 let exists = fm.fileExists(atPath: path)
                                 var size: Int64?
                                 if exists {
-                                    if let attrs = try? fm.attributesOfItem(atPath: path) {
+                                    // 文件夹自身的字节数不是内容大小，不显示。
+                                    if let attrs = try? fm.attributesOfItem(atPath: path),
+                                       attrs[.type] as? FileAttributeType != .typeDirectory {
                                         size = (attrs[.size] as? NSNumber)?.int64Value
                                     }
                                     icons[path] = NSWorkspace.shared.icon(forFile: path)
@@ -875,8 +881,7 @@ private struct PreviewPane: View {
             } else {
                 ModaEmptyState(
                     symbol: "eye",
-                    title: tr("预览区域", "Preview"),
-                    message: tr("选择左侧任意记录以查看完整内容与详情。", "Select an item on the left to inspect its full content and details.")
+                    title: tr("没有可预览的内容", "Nothing to preview")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -902,15 +907,23 @@ private struct PreviewPane: View {
     private func textPreview(for item: PasteItem) -> some View {
         let isCode = item.looksLikeCode
         return ScrollView {
-            Text(verbatim: item.text)
-                .font(isCode
-                      ? .system(size: 12, design: .monospaced)
-                      : .system(size: 13))
-                .foregroundStyle(ModaTheme.textPrimary)
-                .lineSpacing(3)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-                .padding(14)
+            VStack(alignment: .leading, spacing: 12) {
+                Text(verbatim: item.previewText)
+                    .font(isCode
+                          ? .system(size: 12, design: .monospaced)
+                          : .system(size: 13))
+                    .foregroundStyle(ModaTheme.textPrimary)
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                if item.isPreviewTruncated {
+                    Text(tr("仅预览前 \(PasteItem.previewTextLimit) 个字符，粘贴时仍为全文。",
+                            "Showing the first \(PasteItem.previewTextLimit) characters. Pasting uses the full text."))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(ModaTheme.textSecondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .padding(14)
         }
     }
 
@@ -969,17 +982,18 @@ private struct PreviewPane: View {
     }
 
     private func imagePreview(for item: PasteItem) -> some View {
-        VStack(spacing: 10) {
+        let loaded = loadedImageItemID == item.id
+        return VStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(ModaTheme.surfaceWell.opacity(0.6))
-                if let fullImage {
+                if loaded, let fullImage {
                     Image(nsImage: fullImage)
                         .resizable()
                         .scaledToFit()
                         .padding(8)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                } else if isLoadingImage {
+                } else if !loaded {
                     ProgressView()
                         .controlSize(.small)
                 } else {
@@ -1005,7 +1019,7 @@ private struct PreviewPane: View {
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(ModaTheme.textSecondary)
                 }
-                if let imageByteSize {
+                if loaded, let imageByteSize {
                     Text("·").foregroundStyle(ModaTheme.textTertiary)
                     Text(verbatim: ByteCountFormatter.string(fromByteCount: imageByteSize, countStyle: .file))
                         .font(.system(size: 11.5))
@@ -1121,7 +1135,7 @@ private struct PreviewPane: View {
                         }
                         Spacer(minLength: 4)
                         if !exists {
-                            Text(tr("已移动", "Missing"))
+                            Text(tr("找不到", "Missing"))
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(ModaTheme.warning)
                         } else if let size = meta?.size {

@@ -446,9 +446,10 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         case .color:
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
         case .link, .text:
-            let value = text.replacingOccurrences(of: "\n", with: " ")
-                .replacingOccurrences(of: "\t", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // 列表只显示一行，不必处理全文。
+            let head = text.drop(while: \.isWhitespace).prefix(300)
+            let value = String(head.map { $0.isWhitespace ? " " : $0 })
+                .trimmingCharacters(in: .whitespaces)
             return value.isEmpty ? tr("空白内容", "Blank content") : value
         }
     }
@@ -462,7 +463,25 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
 
     var lineCount: Int {
         guard !text.isEmpty else { return 0 }
-        return text.components(separatedBy: .newlines).count
+        var count = 1
+        var previous: UInt8 = 0
+        for byte in text.utf8 {
+            // CRLF 只算一次换行。
+            if byte == 0x0D || (byte == 0x0A && previous != 0x0D) { count += 1 }
+            previous = byte
+        }
+        return count
+    }
+
+    /// 预览只排版开头部分，超长文本全文排版会卡住主线程数秒。复制和粘贴始终使用全文。
+    static let previewTextLimit = 20_000
+
+    var previewText: String {
+        String(text.prefix(Self.previewTextLimit))
+    }
+
+    var isPreviewTruncated: Bool {
+        text.dropFirst(Self.previewTextLimit).isEmpty == false
     }
 
     var linkURL: URL? {
@@ -482,6 +501,7 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
 
     var looksLikeCode: Bool {
         guard kind == .text else { return false }
+        let text = previewText
         let lines = text.components(separatedBy: .newlines)
         if lines.count >= 2 && lines.contains(where: { $0.hasPrefix("    ") || $0.hasPrefix("\t") }) {
             return true
