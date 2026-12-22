@@ -6,7 +6,8 @@ let package = Package(
     defaultLocalization: "en",
     platforms: [.macOS(.v15)],
     dependencies: [
-        .package(url: "https://github.com/ModaInnovation/ModaKit.git", exact: "0.4.1"),
+        // Head of ModaKit PR #9. Repin to the release tag once it is merged.
+        .package(url: "https://github.com/ModaInnovation/ModaKit.git", revision: "2a0bbf8aae22b4f6a497d9e6e95b747b7a429d60"),
     ],
     targets: [
         .executableTarget(
