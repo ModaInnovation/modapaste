@@ -36,8 +36,9 @@ final class ClipboardLibrary: ObservableObject {
             if persistsHistory {
                 let blobPaths = items.flatMap(\.blobPaths)
                 sessionStore.copyBlobs(relativePaths: blobPaths, to: store)
-                store.replaceAll(with: items)
-                sessionStore.clearAll()
+                if store.replaceAll(with: items) {
+                    sessionStore.clearAll()
+                }
             } else {
                 let blobPaths = items.flatMap(\.blobPaths)
                 store.copyBlobs(relativePaths: blobPaths, to: sessionStore)
@@ -290,6 +291,12 @@ final class ClipboardLibrary: ObservableObject {
             sessionStore.deleteUnreferencedBlobs(relativePaths: removed, keeping: remainingRefs)
             thumbnailCache.evict(paths: removed)
         }
+    }
+
+    /// 改用新的上限后会被删除的未置顶记录数。
+    func overflowCount(forCapacity newCapacity: Int) -> Int {
+        let pinned = items.filter(\.isPinned).count
+        return max(0, items.count - pinned - max(0, newCapacity - pinned))
     }
 
     func clearUnpinned() {

@@ -6,6 +6,7 @@ import ModaDesign
 import ModaHotKey
 import ModaPermissions
 import os
+import SwiftUI
 import Testing
 @testable import modaPaste
 
@@ -230,15 +231,18 @@ struct HUDKeyboardAndFlowTests {
         #expect(controller.query == "")
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Escape), modifiers: [], hasMarkedText: false))
 
-        // Delete top item via ⌘⌫ -> next item selected
+        // ⌘⌫ keeps a pinned item; once unpinned it is deleted and the next item is selected
         controller.selectedID = second.id
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Delete), modifiers: [.command], hasMarkedText: false))
+        #expect(controller.currentMatches().count == 3)
+        controller.togglePin(second)
+        #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Delete), modifiers: [.command], hasMarkedText: false))
         #expect(controller.currentMatches().count == 2)
-        #expect(controller.selectedID == third.id)
+        #expect(controller.selectedID == first.id)
 
         // ⌘C copies only without opening settings
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_ANSI_C), modifiers: [.command], hasMarkedText: false))
-        #expect(pb.string(forType: .string) == "Gamma")
+        #expect(pb.string(forType: .string) == "Alpha")
     }
 
     // MARK: - Dual-Mode Placement
@@ -321,7 +325,7 @@ struct HUDKeyboardAndFlowTests {
     // MARK: - Graceful Paste Fallback & Focus Polling
 
     @MainActor
-    @Test("Paste without permission copies and shows 1.4s toast without opening System Settings")
+    @Test("Paste without permission copies and shows an actionable toast without opening System Settings")
     func pasteWithoutPermissionGracefulFallback() throws {
         let suite = "modaPaste.tests.fallback.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -372,8 +376,119 @@ struct HUDKeyboardAndFlowTests {
         #expect(openSettingsCalls == 0)
         #expect(pasteCommandCalls == 0)
         #expect(toasts.count == 1)
-        #expect(abs((toasts.first?.duration ?? 0) - 1.4) < 0.01)
+        // 带按钮的提示要留出点击时间。
+        #expect((toasts.first?.duration ?? 0) >= 3)
         #expect(toasts.first?.actionTitle != nil)
+
+        // 没有目标应用时也要告知内容已复制。
+        controller.executePaste(item, targetPID: nil, activateTarget: { true })
+        #expect(toasts.count == 2)
+        #expect(pasteCommandCalls == 0)
+    }
+
+    @MainActor
+    @Test("Paste target falls back to the last external app only when no own window is visible")
+    func pasteTargetResolution() {
+        func target(_ frontmost: String?, window: Bool) -> String? {
+            PasteController.pasteTarget(frontmost: frontmost, current: "self", lastExternal: "last", ownWindowVisible: window)
+        }
+        #expect(target("other", window: false) == "other")
+        #expect(target("other", window: true) == "other")
+        #expect(target("self", window: false) == "last")
+        #expect(target("self", window: true) == nil)
+        #expect(target(nil, window: false) == nil)
+    }
+
+    @MainActor
+    @Test("Delete and unpin select the neighbour, and key repeat never deletes again")
+    func selectionAfterDeleteAndUnpin() throws {
+        let suite = "modaPaste.tests.selection.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store)
+        let now = Date()
+        let items = (0..<5).map {
+            PasteItem(kind: .text, text: "Item \($0)", isPinned: $0 < 3, createdAt: now.addingTimeInterval(-Double($0)))
+        }
+        items.forEach { library.add($0) }
+        let controller = PasteController(
+            library: library,
+            hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
+            defaults: defaults,
+            postEventPreflight: { false },
+            toastPresenter: { _, _ in }
+        )
+
+        controller.filter = .pinned
+        controller.selectedID = items[1].id
+        let tick = controller.lastKeyboardNavigationTick
+        controller.togglePin(items[1])
+        #expect(controller.selectedID == items[2].id)
+        #expect(controller.lastKeyboardNavigationTick != tick)
+
+        controller.filter = .all
+        controller.selectedID = items[3].id
+        controller.delete(items[3])
+        #expect(controller.selectedID == items[4].id)
+        // 删除其他行不改变当前选中项。
+        controller.delete(items[1])
+        #expect(controller.selectedID == items[4].id)
+        // 置顶记录要先取消置顶才能删除。
+        controller.delete(items[0])
+        #expect(library.items.contains { $0.id == items[0].id })
+
+        let count = library.items.count
+        #expect(controller.handleKeyCommand(
+            keyCode: UInt16(kVK_Delete), modifiers: [.command], hasMarkedText: false, isRepeat: true
+        ))
+        #expect(library.items.count == count)
+    }
+
+    @MainActor
+    @Test("Lowering the history limit reports exactly how many items it deletes")
+    func overflowCountMatchesTrim() throws {
+        let suite = "modaPaste.tests.capacity.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store)
+        for index in 0..<30 {
+            library.add(PasteItem(kind: .text, text: "Item \(index)", isPinned: index < 4))
+        }
+        #expect(library.overflowCount(forCapacity: 50) == 0)
+        #expect(library.overflowCount(forCapacity: 2) == 26)
+        let expected = library.overflowCount(forCapacity: 20)
+        library.capacity = 20
+        #expect(30 - library.items.count == expected)
+        #expect(library.items.filter(\.isPinned).count == 4)
+    }
+
+    @MainActor
+    @Test("Panel routes editing shortcuts to the focused text and swallows Command+Q")
+    func panelRoutesEditingShortcuts() throws {
+        let panel = PastePanel(contentSize: CGSize(width: 200, height: 100)) { EmptyView() }
+        let textView = NSTextView(frame: CGRect(x: 0, y: 0, width: 100, height: 20))
+        textView.string = "query"
+        panel.contentView?.addSubview(textView)
+        panel.makeFirstResponder(textView)
+
+        func press(_ key: String) throws -> Bool {
+            let event = try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
+                windowNumber: panel.windowNumber, context: nil, characters: key,
+                charactersIgnoringModifiers: key, isARepeat: false, keyCode: 0
+            ))
+            return panel.performKeyEquivalent(with: event)
+        }
+        #expect(try press("a"))
+        #expect(textView.selectedRange().length == 5)
+        #expect(try press("q"))
+        #expect(try !press("k"))
     }
 
     @MainActor

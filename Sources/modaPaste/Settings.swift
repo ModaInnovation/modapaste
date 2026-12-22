@@ -86,6 +86,7 @@ private struct ClipboardPreferences: View {
     @ObservedObject var library: ClipboardLibrary
     @ObservedObject var hotKeys: HotKeyCenter<PasteHotKeyAction>
     @ViewState private var confirmClear = false
+    @ViewState private var pendingCapacity: Int?
     @ViewState private var showProtectedApps = false
 
     var body: some View {
@@ -94,7 +95,7 @@ private struct ClipboardPreferences: View {
                 action: .togglePanel,
                 symbol: "keyboard",
                 detail: tr("全局呼出剪贴板历史，输入关键词查找，按回车粘贴。",
-                           "Open clipboard history anywhere, type to search, then press Return to paste."),
+                           "Open from anywhere, type to search, Return to paste."),
                 center: hotKeys,
                 allowClear: true,
                 showsInlineError: true
@@ -119,8 +120,8 @@ private struct ClipboardPreferences: View {
             ModaSettingRow(
                 tr("面板位置", "Panel placement"),
                 "macwindow.on.rectangle",
-                detail: tr("通过快捷键呼出时的默认出现位置。点击菜单栏图标时始终锚定在菜单栏下方。",
-                           "Default position when opened via shortcut. Clicking the menu bar icon always anchors below it.")
+                detail: tr("仅用于快捷键；点菜单栏图标时始终在图标下方。",
+                           "Applies to the shortcut. The menu bar icon always opens it below itself.")
             ) {
                 Picker(tr("面板位置", "Panel placement"), selection: $controller.panelPlacement) {
                     ForEach(PanelPlacementPreference.allCases) { placement in
@@ -135,14 +136,14 @@ private struct ClipboardPreferences: View {
                 tr("显示预览栏", "Show preview pane"),
                 "sidebar.right",
                 detail: tr("在面板右侧实时预览选中项的完整内容与详情。",
-                           "Show a live preview of the selected item on the right side of the panel.")
+                           "Shows the full content of the selected item on the right.")
             ) {
                 Toggle(tr("显示预览栏", "Show preview pane"), isOn: $controller.showPreview)
                     .labelsHidden()
             }
             ModaSettingsDivider()
             ModaPermissionRow(
-                tr("粘贴到原应用", "Paste into the previous app"),
+                tr("自动粘贴到原应用", "Auto-paste into the previous app"),
                 kind: .postEvent,
                 monitor: controller.permissionMonitor,
                 symbol: "doc.on.clipboard",
@@ -170,7 +171,7 @@ private struct ClipboardPreferences: View {
                 tr("过滤密码管理器与隐藏内容", "Filter password managers and concealed content"),
                 "hand.raised",
                 detail: tr("自动跳过密码管理器及系统标记为隐藏、临时的剪贴板内容。",
-                           "Automatically skip password managers and clipboard items marked concealed or transient.")
+                           "Skips password managers and concealed or transient items.")
             ) {
                 Toggle(
                     tr("过滤密码管理器与隐藏内容", "Filter password managers and concealed content"),
@@ -182,8 +183,11 @@ private struct ClipboardPreferences: View {
             ModaSettingRow(
                 tr("默认保护的隐私应用", "Protected privacy apps"),
                 "lock.shield",
-                detail: tr("默认拦截 \(PrivacyPolicy.defaultProtectedApps.count) 款常见密码管理器与钥匙串应用。",
-                           "\(PrivacyPolicy.defaultProtectedApps.count) password managers and keychain apps are blocked by default.")
+                detail: library.filterSensitiveContent
+                    ? tr("默认拦截 \(PrivacyPolicy.defaultProtectedApps.count) 款常见密码管理器与钥匙串应用。",
+                         "\(PrivacyPolicy.defaultProtectedApps.count) password managers and keychain apps are blocked by default.")
+                    : tr("过滤已关闭，当前不会拦截这些应用。",
+                         "Filtering is off, so these apps are not blocked.")
             ) {
                 Button(showProtectedApps ? tr("收起", "Hide") : tr("查看", "View")) {
                     showProtectedApps.toggle()
@@ -212,7 +216,7 @@ private struct ClipboardPreferences: View {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(ModaTheme.separator, lineWidth: 0.5)
                 )
-                .padding(.horizontal, 16)
+                .padding(.leading, ModaSettingsLayout.iconLeadingInset)
                 .padding(.bottom, 12)
             }
             ModaSettingsDivider()
@@ -254,7 +258,6 @@ private struct ClipboardPreferences: View {
                             }
                         }
                         .padding(.leading, ModaSettingsLayout.iconLeadingInset)
-                        .padding(.trailing, 14)
                         .padding(.vertical, 8)
                     }
                 }
@@ -266,15 +269,15 @@ private struct ClipboardPreferences: View {
             ModaSettingRow(
                 tr("退出后保留历史记录", "Keep history between launches"),
                 "internaldrive",
-                detail: tr("仅保存在这台 Mac 上，图片以 PNG 格式保存。",
-                           "Stored on this Mac only. Images are saved as PNG.")
+                detail: tr("仅保存在这台 Mac 上；关闭后，退出时会清空全部记录。",
+                           "Stored on this Mac only. When off, everything is erased on quit.")
             ) {
                 Toggle(tr("退出后保留历史记录", "Keep history between launches"), isOn: $library.persistsHistory)
                     .labelsHidden()
             }
             ModaSettingsDivider()
             ModaSettingRow(tr("历史记录上限", "History limit"), "clock") {
-                Picker(tr("历史记录上限", "History limit"), selection: $library.capacity) {
+                Picker(tr("历史记录上限", "History limit"), selection: capacitySelection) {
                     ForEach([50, 100, 200, 500], id: \.self) { count in
                         Text(tr("\(count) 条", "\(count) items")).tag(count)
                     }
@@ -299,6 +302,30 @@ private struct ClipboardPreferences: View {
         } message: {
             Text(tr("已置顶的记录将会保留。", "Pinned items will be kept."))
         }
+        .confirmationDialog(
+            tr("降低历史记录上限？", "Lower the history limit?"),
+            isPresented: Binding(get: { pendingCapacity != nil }, set: { if !$0 { pendingCapacity = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingCapacity
+        ) { newCapacity in
+            Button(tr("降低并删除", "Lower and Delete"), role: .destructive) { library.capacity = newCapacity }
+            Button(tr("取消"), role: .cancel) {}
+        } message: { newCapacity in
+            let count = library.overflowCount(forCapacity: newCapacity)
+            Text(tr("最早的 \(count) 条未置顶记录将被删除，无法恢复。",
+                    count == 1 ? "The oldest unpinned item will be permanently deleted."
+                        : "The oldest \(count) unpinned items will be permanently deleted."))
+        }
+    }
+
+    private var capacitySelection: Binding<Int> {
+        Binding(get: { library.capacity }, set: { newCapacity in
+            if library.overflowCount(forCapacity: newCapacity) > 0 {
+                pendingCapacity = newCapacity
+            } else {
+                library.capacity = newCapacity
+            }
+        })
     }
 
     private func chooseIgnoredApp() {
@@ -460,7 +487,7 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 12) {
             ModaSettingsCard {
                 ModaPermissionRow(
-                    tr("粘贴到原应用", "Paste into the previous app"),
+                    tr("自动粘贴到原应用", "Auto-paste into the previous app"),
                     kind: .postEvent,
                     monitor: controller.permissionMonitor,
                     symbol: "hand.raised",
@@ -469,7 +496,7 @@ struct OnboardingView: View {
                              "Ready. Selecting an item will paste it back into the previous app.")
                         : tr("未授权时仍可正常复制，随后按 ⌘V 粘贴。",
                              "Without permission, items are still copied so you can press ⌘V."),
-                    actionTitle: tr("开启权限", "Enable"),
+                    actionTitle: tr("前往授权", "Grant Access"),
                     prominentAction: true,
                     onAction: { _ = controller.requestPasteAccess() }
                 )

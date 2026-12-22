@@ -98,6 +98,7 @@ struct HotKeyAndPermissionsTests {
         var granted = false
         var requestCount = 0
         var openedURLs: [URL] = []
+        var toasts: [ToastNotificationPayload] = []
 
         let suiteName = "modaPaste.tests.controller.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -119,8 +120,10 @@ struct HotKeyAndPermissionsTests {
             openSettingsURL: { url in
                 openedURLs.append(url)
                 return true
-            }
+            },
+            toastPresenter: { payload, _ in toasts.append(payload) }
         )
+        #expect(!controller.permissionMonitor.activateAppOnGrant)
 
         #expect(!controller.pasteAccess)
         #expect(controller.pasteAccessStatus == .denied)
@@ -139,6 +142,8 @@ struct HotKeyAndPermissionsTests {
         controller.refreshPasteAccess()
         #expect(controller.pasteAccess)
         #expect(controller.pasteAccessStatus == .granted)
+        // 没有可见窗口时只提示，不激活应用。
+        #expect(toasts.map(\.tone) == [.success])
 
         // Once granted, requestPasteAccess short-circuits without opening System Settings again.
         #expect(controller.requestPasteAccess())
