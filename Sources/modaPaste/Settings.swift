@@ -123,13 +123,7 @@ private struct ClipboardPreferences: View {
                 detail: tr("仅用于快捷键；点菜单栏图标时始终在图标下方。",
                            "Applies to the shortcut. The menu bar icon always opens it below itself.")
             ) {
-                Picker(tr("面板位置", "Panel placement"), selection: $controller.panelPlacement) {
-                    ForEach(PanelPlacementPreference.allCases) { placement in
-                        Text(placement.title).tag(placement)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
+                ModaMenuPicker(tr("面板位置", "Panel placement"), selection: $controller.panelPlacement, options: Array(PanelPlacementPreference.allCases)) { $0.title }
             }
             ModaSettingsDivider()
             ModaSettingRow(
@@ -277,13 +271,7 @@ private struct ClipboardPreferences: View {
             }
             ModaSettingsDivider()
             ModaSettingRow(tr("历史记录上限", "History limit"), "clock") {
-                Picker(tr("历史记录上限", "History limit"), selection: capacitySelection) {
-                    ForEach([50, 100, 200, 500], id: \.self) { count in
-                        Text(tr("\(count) 条", "\(count) items")).tag(count)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
+                ModaMenuPicker(tr("历史记录上限", "History limit"), selection: capacitySelection, options: [50, 100, 200, 500]) { tr("\($0) 条", "\($0) items") }
             }
             ModaSettingsDivider()
             ModaSettingRow(tr("清理未置顶的记录", "Clear unpinned items"), "trash") {
@@ -348,7 +336,6 @@ private struct ClipboardPreferences: View {
 private struct GeneralPreferences: View {
     @ObservedObject var controller: PasteController
     @ObservedObject var loginItem: LoginItemController
-    @Bindable private var appLocale = ModaLocale.shared
 
     var body: some View {
         ModaSettingsSection(tr("启动")) {
@@ -381,15 +368,7 @@ private struct GeneralPreferences: View {
         ModaSettingsSection(tr("界面")) {
             ModaAppearanceRow(symbol: "circle.lefthalf.filled")
             ModaSettingsDivider()
-            ModaSettingRow(tr("语言"), "globe") {
-                Picker(tr("语言"), selection: $appLocale.preference) {
-                    Text(tr("跟随系统")).tag(ModaLanguage.system)
-                    Text(verbatim: "简体中文").tag(ModaLanguage.chinese)
-                    Text(verbatim: "English").tag(ModaLanguage.english)
-                }
-                .labelsHidden()
-                .fixedSize()
-            }
+            ModaLanguageRow(symbol: "globe")
         }
 
         ModaDiagnosticsSection(
