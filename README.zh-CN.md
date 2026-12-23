@@ -5,6 +5,12 @@
   搜索刚刚复制的内容，固定常用片段，按一个快捷键再次粘贴。
 </p>
 
+<p align="center">
+  <a href="https://modainnovation.com/downloads/modapaste/zh"><strong>下载 Mac 版</strong></a> ·
+  <a href="https://modainnovation.com/modapaste/zh">官网</a> ·
+  <a href="README.md" lang="en">English</a>
+</p>
+
 modaPaste 是一款本地优先的剪贴板管理工具，适用于搭载 Apple 芯片、运行 macOS 15 或更高版本的 Mac。它常驻菜单栏，按 **⌥⌘V** 打开。
 
 ## 功能

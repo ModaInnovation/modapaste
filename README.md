@@ -5,6 +5,12 @@
   Search what you copied, pin what you reuse and paste it back with one shortcut.
 </p>
 
+<p align="center">
+  <a href="https://modainnovation.com/downloads/modapaste"><strong>Download for Mac</strong></a> ·
+  <a href="https://modainnovation.com/modapaste">Website</a> ·
+  <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
+</p>
+
 modaPaste is a small, local-first clipboard manager for Apple silicon Macs running macOS 15 or later. It lives in the menu bar and opens with **⌥⌘V**.
 
 ## Features
