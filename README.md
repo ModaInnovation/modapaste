@@ -11,6 +11,8 @@
   <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
 </p>
 
+Looking for a free, open-source **Paste alternative**? See [how modaPaste compares with Paste](https://modainnovation.com/compare/paste-alternative). It’s part of Moda, a free and open-source [Setapp alternative](https://github.com/ModaInnovation).
+
 modaPaste is a small, local-first clipboard manager for Apple silicon Macs running macOS 15 or later. It lives in the menu bar and opens with **⌥⌘V**.
 
 ## Features
@@ -43,3 +45,5 @@ The app requires an Apple silicon Mac and macOS 15 or later. Pasting into anothe
 ## License
 
 Apache License 2.0
+
+Other product names are trademarks of their owners. Moda Innovation isn’t affiliated with them.
