@@ -11,6 +11,8 @@
   <a href="README.md" lang="en">English</a>
 </p>
 
+modaPaste 是免费开源的 **Paste 平替**，可以看看[两者的对比](https://modainnovation.com/compare/paste-alternative/zh)。它属于 Moda 系列，一套免费开源的 [Setapp 平替](https://github.com/ModaInnovation)。
+
 modaPaste 是一款本地优先的剪贴板管理工具，适用于搭载 Apple 芯片、运行 macOS 15 或更高版本的 Mac。它常驻菜单栏，按 **⌥⌘V** 打开。
 
 ## 功能
@@ -43,3 +45,5 @@ modaPaste 使用 Swift、AppKit、SwiftUI 和 Sparkle 2.11.0。需要搭载 Appl
 ## 许可证
 
 Apache License 2.0
+
+文中提到的其他产品名称是各自所有者的商标，与 Moda Innovation 没有关联。
