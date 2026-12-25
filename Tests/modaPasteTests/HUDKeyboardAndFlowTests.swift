@@ -845,4 +845,89 @@ struct HUDKeyboardAndFlowTests {
         library.pollOnce()
         #expect(library.items.isEmpty)
     }
+
+    @MainActor
+    @Test("App switch immediately polls attributed to outgoing app before updating lastExternalApp")
+    func appSwitchAttributesToOutgoingApp() async throws {
+        let suite = "modaPaste.tests.appswitch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let (store, dir) = try makeTempStore()
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally(); defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb)
+        library.addIgnoredBundleID("com.example.SecretApp")
+        let controller = PasteController(library: library, hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()), defaults: defaults, postEventPreflight: { false }, toastPresenter: { _, _ in })
+
+        // Copy in ignored app, switch immediately to Safari -> blocked and not re-captured later.
+        controller.handleExternalAppSwitch(to: AppAttribution(bundleID: "com.example.SecretApp", name: "SecretApp"))
+        pb.clearContents(); pb.setString("secret-from-ignored-app", forType: .string)
+        controller.handleExternalAppSwitch(to: AppAttribution(bundleID: "com.apple.Safari", name: "Safari"))
+        await library.waitForPendingIngests()
+        library.pollOnce(attributedApp: AppAttribution(bundleID: "com.apple.Safari", name: "Safari"))
+        await library.waitForPendingIngests()
+        #expect(library.items.isEmpty)
+
+        // Copy in Notes, switch immediately to Safari -> attributed to Notes, not Safari.
+        controller.handleExternalAppSwitch(to: AppAttribution(bundleID: "com.apple.Notes", name: "Notes"))
+        pb.clearContents(); pb.setString("copied-in-notes", forType: .string)
+        controller.handleExternalAppSwitch(to: AppAttribution(bundleID: "com.apple.Safari", name: "Safari"))
+        await library.waitForPendingIngests()
+        #expect(library.items.count == 1 && library.items.first?.text == "copied-in-notes" && library.items.first?.sourceBundleID == "com.apple.Notes")
+
+        // P2-4: Switching through modaPaste clears stale external attribution so a copy inside modaPaste is not attributed to Safari.
+        controller.handleExternalAppSwitch(to: AppAttribution(bundleID: "com.modainnovation.modapaste", name: "modaPaste"), isCurrentApp: true)
+        pb.clearContents(); pb.setString("copied-in-modapaste", forType: .string)
+        controller.handleExternalAppSwitch(to: AppAttribution(bundleID: "com.apple.TextEdit", name: "TextEdit"))
+        await library.waitForPendingIngests()
+        #expect(library.items.count == 1 && library.items.first?.text == "copied-in-notes")
+
+        // P2-4: Explicit unbundled attributedApp (bundleID == nil) must not inherit incoming frontmostApp bundle ID.
+        let unbundledPayload = PasteboardReader.readPayload(
+            from: pb,
+            filterSensitiveContent: true,
+            customIgnoredBundleIDs: [],
+            frontmostApp: .current,
+            attributedApp: AppAttribution(bundleID: nil, name: "cli-tool")
+        )
+        #expect(unbundledPayload?.sourceBundleID == nil && unbundledPayload?.sourceApp == "cli-tool")
+    }
+
+    @MainActor
+    @Test("Polling suspends on sleep or screen lock and resumes with immediate sync on wake and unlock")
+    func sleepAndLockSuspendPollingAndResumeWithSync() async throws {
+        let suite = "modaPaste.tests.sleep.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let (store, dir) = try makeTempStore()
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally(); defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+
+        let (ws, dist) = (NotificationCenter(), NotificationCenter())
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb, workspaceNotificationCenter: ws, distributedNotificationCenter: dist)
+        library.start(); defer { library.stop() }
+        #expect(library.isPollerActive)
+
+        ws.post(name: NSWorkspace.willSleepNotification, object: nil)
+        #expect(!library.isPollerActive)
+        pb.clearContents(); pb.setString("after-sleep-copy", forType: .string)
+        library.pollOnce(); await library.waitForPendingIngests()
+        #expect(library.items.isEmpty)
+
+        ws.post(name: NSWorkspace.didWakeNotification, object: nil)
+        #expect(library.isPollerActive)
+        await library.waitForPendingIngests()
+        #expect(library.items.first?.text == "after-sleep-copy")
+
+        // Overlapping lock + screen sleep stays suspended on screensDidWake until unlock.
+        dist.post(name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        ws.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        #expect(!library.isPollerActive)
+        ws.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        #expect(!library.isPollerActive)
+        pb.clearContents(); pb.setString("after-unlock-copy", forType: .string)
+        dist.post(name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        #expect(library.isPollerActive)
+        await library.waitForPendingIngests()
+        #expect(library.items.first?.text == "after-unlock-copy")
+    }
 }

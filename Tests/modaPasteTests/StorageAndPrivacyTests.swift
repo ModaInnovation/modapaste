@@ -672,4 +672,309 @@ struct PrivacyAndClassificationTests {
         let results = store.search(query: "Alpha\0\u{07}Beta", filter: .all)
         #expect(results.map(\.id) == [item.id])
     }
+
+    @MainActor
+    private func makeHarness(_ prefix: String, inMemory: Bool = false) throws -> (ClipboardLibrary, HistoryStore, NSPasteboard, URL, () -> Void) {
+        let dir = makeTempDir(prefix)
+        let store = try HistoryStore(directoryURL: dir, inMemory: inMemory)
+        let suite = "modaPaste.tests.\(prefix).\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let pb = NSPasteboard.withUniqueName()
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb)
+        return (library, store, pb, dir, {
+            pb.releaseGlobally()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        })
+    }
+
+    @MainActor
+    @Test("Spreadsheet and rich text accompanying preview images prioritize text while pure image apps keep image")
+    func spreadsheetTextVsImageClassification() async throws {
+        let (library, store, pb, _, cleanup) = try makeHarness("classify-prio")
+        defer { cleanup() }
+        let (tiff, png) = (makeTIFFData(width: 80, height: 40), makePNGData(width: 80, height: 40))
+
+        // Excel tabular text + RTF + TIFF preview -> captures .text and supports plainTextOnly paste.
+        let attr = NSAttributedString(string: "Q4\t1200\nQ1\t1500")
+        let rtf = try attr.data(from: NSRange(location: 0, length: attr.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+        pb.clearContents()
+        pb.setString("Q4\t1200\nQ1\t1500", forType: .string)
+        pb.setString("Q4\t1200\nQ1\t1500", forType: .tabularText)
+        pb.setData(rtf, forType: .rtf)
+        pb.setData(tiff, forType: .tiff)
+        pb.setString("com.microsoft.Excel", forType: PrivacyPolicy.sourcePasteboardType)
+        let excelItem = try #require(await library.captureFromPasteboard(pb, frontmostApp: nil))
+        #expect(excelItem.kind == .text && excelItem.text == "Q4\t1200\nQ1\t1500" && excelItem.richBlobPath != nil)
+        pb.clearContents()
+        #expect(excelItem.write(to: pb, blobURLResolver: store.blobURL(for:), plainTextOnly: true))
+        #expect(pb.data(forType: .rtf) == nil && pb.string(forType: .string) == "Q4\t1200\nQ1\t1500")
+
+        // Pure image app, browser Copy Image variants (alt text, data URI, format query, extensionless CDN, spaced filename), and inline \u{FFFC} attachment all preserve .image.
+        for (text, source, html) in [
+            ("annotated-diagram", "com.apple.Preview", nil as String?),
+            ("A golden retriever puppy", "com.apple.Safari", "<img src=\"https://example.com/dog.jpg\" alt=\"A golden retriever puppy\">"),
+            ("A golden retriever puppy", "com.apple.Safari", nil),
+            ("data:image/png;base64,iVBORw0KGgo=", "com.apple.Safari", "<img src=\"data:image/png;base64,iVBORw0KGgo=\">"),
+            ("https://pbs.twimg.com/media/AbCdEf?format=jpg&name=large", "com.apple.Safari", "<p>https://pbs.twimg.com/media/AbCdEf?format=jpg&name=large</p>"),
+            ("https://images.unsplash.com/photo-1500", "com.apple.Safari", nil),
+            ("https://github.com/user-attachments/assets/550e8400-e29b-41d4-a716-446655440000", "com.apple.Safari", nil),
+            ("Screenshot 2026-12-25 at 10.00.00.png", "com.apple.Safari", "<p>Screenshot 2026-12-25 at 10.00.00.png</p>"),
+            ("\u{FFFC}\n", "com.apple.mail", nil),
+        ] {
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            pb.setData(png, forType: .png)
+            if let html { pb.setData(Data(html.utf8), forType: .html) }
+            pb.setString(source, forType: PrivacyPolicy.sourcePasteboardType)
+            #expect((await library.captureFromPasteboard(pb, frontmostApp: nil))?.kind == .image)
+        }
+
+        // Copied web article HTML with non-image text alongside thumbnail PNG still captures .text.
+        pb.clearContents()
+        pb.setString("Article headline", forType: .string)
+        pb.setData(Data("<article><h1>Article headline</h1><img src=\"thumb.png\"></article>".utf8), forType: .html)
+        pb.setData(png, forType: .png)
+        pb.setString("com.apple.Safari", forType: PrivacyPolicy.sourcePasteboardType)
+        let articleItem = try #require(await library.captureFromPasteboard(pb, frontmostApp: nil))
+        #expect(articleItem.kind == .text && articleItem.text == "Article headline")
+
+        // Corrupt PNG with valid TIFF fallback decodes off main actor and falls back to TIFF.
+        pb.clearContents()
+        pb.setData(Data("not-a-valid-png".utf8), forType: .png)
+        pb.setData(tiff, forType: .tiff)
+        let fallbackImg = try #require(await library.captureFromPasteboard(pb, frontmostApp: nil))
+        #expect(fallbackImg.kind == .image && fallbackImg.pixelWidth == 80 && fallbackImg.pixelHeight == 40)
+    }
+
+    @MainActor
+    @Test("Whitespace-only text and oversized text or image payloads are rejected")
+    func whitespaceAndSizeCaps() async throws {
+        let (library, store, pb, _, cleanup) = try makeHarness("caps")
+        defer { cleanup() }
+        let worker = ClipboardIngestWorker(store: store)
+
+        pb.clearContents()
+        pb.setString("   \n\t\r\n  ", forType: .string)
+        #expect(await library.captureFromPasteboard(pb, frontmostApp: nil) == nil)
+        #expect(await worker.ingest(.init(content: .text("  \t\n ", richData: nil, richExtension: nil), sourceApp: "Notes", sourceBundleID: "com.apple.Notes", capturedAt: .now)) == nil)
+
+        // Oversized text (>1 MB) with RTF flavor rejected even with preview TIFF; oversized image (>20 MB) rejected in reader & worker.
+        pb.clearContents()
+        pb.setString(String(repeating: "a", count: ClipboardIngestWorker.maxTextByteCount + 1), forType: .string)
+        pb.setData(Data("{\\rtf1 oversized}".utf8), forType: .rtf)
+        pb.setData(makeTIFFData(width: 40, height: 40), forType: .tiff)
+        #expect(await library.captureFromPasteboard(pb, frontmostApp: nil) == nil)
+
+        let oversizedImage = Data(count: ClipboardIngestWorker.maxImageByteCount + 1)
+        #expect(ClipboardIngestWorker.processAndStoreImage(rawData: oversizedImage, isPNG: true, into: store) == nil)
+        pb.clearContents()
+        pb.setData(oversizedImage, forType: .png)
+        #expect(await library.captureFromPasteboard(pb, frontmostApp: nil) == nil)
+    }
+
+    @MainActor
+    @Test("Clearing history increments mutationGeneration so in-flight poll ingests cannot resurrect items or leak blobs")
+    func mutationGenerationPreventsResurrection() async throws {
+        let (library, store, pb, _, cleanup) = try makeHarness("mutgen")
+        defer { cleanup() }
+        func dirCount(_ url: URL) -> Int {
+            ((try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []).count
+        }
+
+        pb.clearContents()
+        pb.setData(makePNGData(width: 160, height: 120, color: .systemPurple), forType: .png)
+        let gen0 = library.mutationGeneration
+        library.pollOnce()
+        library.clearAll()
+        await library.waitForPendingIngests()
+        #expect(library.mutationGeneration == gen0 + 1 && library.items.isEmpty && store.loadAll().isEmpty)
+        #expect(dirCount(store.blobsDirectoryURL) == 0 && dirCount(store.thumbsDirectoryURL) == 0)
+
+        let pinned = PasteItem(kind: .text, text: "Keep pinned", isPinned: true)
+        library.add(pinned)
+        pb.clearContents()
+        pb.setData(makePNGData(width: 120, height: 90, color: .systemOrange), forType: .png)
+        let gen1 = library.mutationGeneration
+        library.pollOnce()
+        library.clearUnpinned()
+        await library.waitForPendingIngests()
+        #expect(library.mutationGeneration == gen1 + 1 && library.items.map(\.id) == [pinned.id])
+        #expect(dirCount(store.blobsDirectoryURL) == 0 && dirCount(store.thumbsDirectoryURL) == 0)
+    }
+
+    @MainActor
+    @Test("SQLite enables secure_delete, truncates WAL on clears and non-persistent switch, and sweeps stale session dirs")
+    func secureDeleteWALTruncateAndStaleSessionSweep() throws {
+        let (library, store, _, dir, cleanup) = try makeHarness("secure")
+        defer { cleanup() }
+        #expect(store.isSecureDeleteEnabled())
+
+        let walURL = dir.appendingPathComponent("\(HistoryStore.databaseFileName)-wal")
+        func walSize() -> Int { ((try? FileManager.default.attributesOfItem(atPath: walURL.path)[.size] as? NSNumber)?.intValue) ?? 0 }
+
+        library.add(PasteItem(kind: .text, text: "p-" + String(repeating: "p", count: 4096), isPinned: true))
+        library.add(PasteItem(kind: .text, text: "t-" + String(repeating: "t", count: 8192)))
+        #expect(walSize() > 0)
+        library.clearUnpinned()
+        #expect(walSize() == 0)
+
+        library.add(PasteItem(kind: .text, text: "c-" + String(repeating: "c", count: 8192)))
+        #expect(walSize() > 0)
+        library.clearAll()
+        #expect(walSize() == 0)
+
+        library.add(PasteItem(kind: .text, text: "x-" + String(repeating: "x", count: 8192)))
+        #expect(walSize() > 0)
+        library.persistsHistory = false
+        #expect(walSize() == 0)
+
+        let sweepRoot = makeTempDir("sweep-root")
+        defer { try? FileManager.default.removeItem(at: sweepRoot) }
+        let staleDir = sweepRoot.appendingPathComponent("\(HistoryStore.sessionDirectoryPrefix)stale-1", isDirectory: true)
+        let excludedDir = sweepRoot.appendingPathComponent("\(HistoryStore.sessionDirectoryPrefix)excluded-1", isDirectory: true)
+        let unrelatedDir = sweepRoot.appendingPathComponent("unrelated-dir", isDirectory: true)
+        for url in [staleDir, excludedDir, unrelatedDir] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+        let activeSession = try HistoryStore(directoryURL: sweepRoot.appendingPathComponent("\(HistoryStore.sessionDirectoryPrefix)active-1", isDirectory: true), inMemory: true, isEphemeralDirectory: true)
+        defer { activeSession.close() }
+
+        // P2-1: Symlinks and regular files matching modaPaste-session-* must be skipped.
+        let outsideTarget = makeTempDir("sweep-outside")
+        try FileManager.default.createDirectory(at: outsideTarget, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outsideTarget) }
+        let symlinkEntry = sweepRoot.appendingPathComponent("\(HistoryStore.sessionDirectoryPrefix)link-1")
+        let fileEntry = sweepRoot.appendingPathComponent("\(HistoryStore.sessionDirectoryPrefix)file-1")
+        try FileManager.default.createSymbolicLink(at: symlinkEntry, withDestinationURL: outsideTarget)
+        try Data("not-a-dir".utf8).write(to: fileEntry)
+
+        #expect(HistoryStore.sweepStaleSessionDirectories(in: sweepRoot, excluding: [excludedDir]) == 1)
+        #expect(!FileManager.default.fileExists(atPath: staleDir.path))
+        for kept in [excludedDir, activeSession.baseDirectoryURL, unrelatedDir, outsideTarget, fileEntry] {
+            #expect(FileManager.default.fileExists(atPath: kept.path))
+        }
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: symlinkEntry.path)) != nil)
+    }
+
+    @MainActor
+    @Test("In-flight blob reservations protect active blobs from cleanup and handle concurrent same-hash reservations")
+    func blobReservationsProtectAgainstCleanup() async throws {
+        let (_, store, _, _, cleanup) = try makeHarness("blob-res")
+        defer { cleanup() }
+        let worker = ClipboardIngestWorker(store: store)
+        let png = makePNGData(width: 96, height: 64, color: .systemGreen)
+        let payload = CapturedPasteboardPayload(content: .image(data: png, isPNG: true), sourceApp: "Preview", sourceBundleID: "com.apple.Preview", capturedAt: .now)
+
+        let first = try #require(await worker.ingestReservingBlobs(payload, into: store))
+        let second = try #require(await worker.ingestReservingBlobs(payload, into: store))
+        let imagePath = try #require(first.item.imageBlobPath)
+        let imageURL = try #require(store.blobURL(for: imagePath))
+
+        // Both active reservations protect the written blobs before DB upsert.
+        #expect(store.cleanupOrphanedBlobs() == 0)
+        #expect(FileManager.default.fileExists(atPath: imageURL.path))
+
+        // Releasing one reservation while the second same-hash reservation is active must still protect the blob.
+        first.reservation.release()
+        #expect(store.cleanupOrphanedBlobs() == 0)
+        #expect(FileManager.default.fileExists(atPath: imageURL.path))
+
+        // Once all reservations are released without upsert, cleanup removes image + thumbnail.
+        second.reservation.release()
+        #expect(store.cleanupOrphanedBlobs() >= 1)
+        #expect(!FileManager.default.fileExists(atPath: imageURL.path))
+    }
+
+    @MainActor
+    @Test("Switching persistsHistory off increments mutationGeneration and discards in-flight persistent blobs")
+    func persistsHistoryToggleOffDiscardsInFlightBlobs() async throws {
+        let (library, store, pb, _, cleanup) = try makeHarness("persist-race")
+        defer { cleanup() }
+        pb.clearContents()
+        pb.setData(makePNGData(width: 110, height: 70, color: .systemTeal), forType: .png)
+        let gen0 = library.mutationGeneration
+        library.pollOnce()
+        library.persistsHistory = false
+        #expect(library.mutationGeneration == gen0 + 1)
+        await library.waitForPendingIngests()
+        #expect(library.items.isEmpty && store.loadAll().isEmpty)
+        let blobs = (try? FileManager.default.contentsOfDirectory(at: store.blobsDirectoryURL, includingPropertiesForKeys: nil)) ?? []
+        let thumbs = (try? FileManager.default.contentsOfDirectory(at: store.thumbsDirectoryURL, includingPropertiesForKeys: nil)) ?? []
+        #expect(blobs.isEmpty && thumbs.isEmpty)
+    }
+
+    @MainActor
+    @Test("stop() clears suspensionReasons and cancels in-flight ingests without adding items")
+    func stopClearsSuspensionAndCancelsInFlightIngest() async throws {
+        let (library, store, pb, _, cleanup) = try makeHarness("stop-cancel")
+        defer { cleanup() }
+        let ws = NotificationCenter()
+        let dist = NotificationCenter()
+        let suite = "modaPaste.tests.stop-sus.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let suspended = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb, workspaceNotificationCenter: ws, distributedNotificationCenter: dist)
+
+        suspended.start()
+        ws.post(name: NSWorkspace.willSleepNotification, object: nil)
+        #expect(!suspended.isPollerActive)
+        let genBeforeStop = suspended.mutationGeneration
+        suspended.stop()
+        #expect(suspended.mutationGeneration == genBeforeStop + 1)
+        suspended.start()
+        #expect(suspended.isPollerActive)
+        suspended.stop()
+
+        pb.clearContents()
+        pb.setData(makePNGData(width: 128, height: 96, color: .systemRed), forType: .png)
+        library.pollOnce()
+        library.stop()
+        await library.waitForPendingIngests()
+        #expect(library.items.isEmpty && store.loadAll().isEmpty)
+    }
+
+    @MainActor
+    @Test("Expanded defaultProtectedApps blocks new password managers and secret filter blocks high-confidence credentials")
+    func expandedProtectedAppsAndSecretFilter() async throws {
+        for bundleID in [
+            "com.1password.1password-nightly", "com.markmcguill.strongbox", "me.proton.pass.electron",
+            "com.nordsec.nordpass", "com.yubico.yubioath", "com.markmcguill.strongbox.pro",
+            "me.proton.pass.catalyst", "com.yubico.authenticator",
+        ] {
+            #expect(PrivacyPolicy.shouldBlock(pasteboardTypes: [NSPasteboard.PasteboardType.string.rawValue], sourceBundleID: bundleID, filterSensitiveContent: true, customIgnoredBundleIDs: []))
+        }
+        for secret in [
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----",
+            ["sk", "live", "51H2xYz9AbCdEf1234567890"].joined(separator: "_"), ["sk", "test", "51H2xYz9AbCdEf1234567890"].joined(separator: "_"),
+            "sk-1234567890abcdefghijklmnop", "sk-ant-api03-AbCdEf1234567890-XyZ987",
+            "sk-or-v1-0123456789abcdef0123456789abcdef", "sk-proj-AbCdEf1234567890_XyZ987",
+            "ghp_1234567890abcdefghijklmnop", "github_pat_1234567890abcdefghijklmnop",
+            "AKIAIOSFODNN7EXAMPLE", "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+            "hf_1234567890abcdefghijklmnop", "npm_1234567890abcdefghijklmnop",
+            "xoxb-1234567890-abcdef123456", "xoxp-1234567890-abcdef123456", "xoxa-1234567890-abcdef123456",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        ] { #expect(PrivacyPolicy.containsHighConfidenceSecret(secret)) }
+        for sample in [
+            "-----BEGIN PUBLIC KEY-----\nMIIBIjAN\n-----END PUBLIC KEY-----",
+            "sk-spinner-rotating-plane", "sk-123", "Normal clipboard note about project deadlines.",
+            "sk-test-integration-suite", "sk-live-checkout-service", "sk-proj-documentation-guide",
+            "sk-ant-design-component-box", "https://docs.example.com/sk-test-environment-setup",
+            "sk-550e8400-e29b-41d4-a716-446655440000", "sk-2026-product-catalog",
+            "sk-loading_indicator_view", "sk-MainNavigationController",
+        ] { #expect(!PrivacyPolicy.containsHighConfidenceSecret(sample)) }
+
+        // P2-5: Bounded PEM regex handles 1 MB adversarial input cleanly without matching.
+        let adversarial = "-----BEGIN " + String(repeating: "A ", count: 500_000) + "PRIVATE KEY"
+        #expect(!PrivacyPolicy.containsHighConfidenceSecret(adversarial))
+
+        let (library, _, pb, _, cleanup) = try makeHarness("secrets", inMemory: true)
+        defer { cleanup() }
+        let token = "ghp_1234567890abcdefghijklmnop"
+        pb.clearContents()
+        pb.setString(token, forType: .string)
+        #expect(library.ignoreSecrets)
+        #expect((await library.captureFromPasteboard(pb, frontmostApp: nil)) == nil)
+        library.ignoreSecrets = false
+        #expect((await library.captureFromPasteboard(pb, frontmostApp: nil))?.text == token)
+    }
 }

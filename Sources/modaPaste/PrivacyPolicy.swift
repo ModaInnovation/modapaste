@@ -1,11 +1,23 @@
 import AppKit
 import Foundation
+import ModaAppCore
 
 struct ProtectedAppInfo: Identifiable, Hashable, Sendable {
     let bundleID: String
-    let displayName: String
+    let displayNameEN: String
+    let displayNameZH: String
+
+    var displayName: String {
+        tr(displayNameZH, displayNameEN)
+    }
 
     var id: String { bundleID }
+
+    init(bundleID: String, displayName: String, chineseDisplayName: String? = nil) {
+        self.bundleID = bundleID
+        self.displayNameEN = displayName
+        self.displayNameZH = chineseDisplayName ?? displayName
+    }
 }
 
 enum PrivacyPolicy {
@@ -24,18 +36,117 @@ enum PrivacyPolicy {
     static let blockedPasteboardTypeSet: Set<String> = Set(blockedPasteboardTypes)
 
     static let defaultProtectedApps: [ProtectedAppInfo] = [
-        ProtectedAppInfo(bundleID: "com.apple.Passwords", displayName: "Passwords"),
-        ProtectedAppInfo(bundleID: "com.apple.keychainaccess", displayName: "Keychain Access"),
+        ProtectedAppInfo(bundleID: "com.apple.Passwords", displayName: "Passwords", chineseDisplayName: "密码"),
+        ProtectedAppInfo(bundleID: "com.apple.keychainaccess", displayName: "Keychain Access", chineseDisplayName: "钥匙串访问"),
         ProtectedAppInfo(bundleID: "com.1password.1password", displayName: "1Password"),
+        ProtectedAppInfo(bundleID: "com.1password.1password-nightly", displayName: "1Password Nightly"),
         ProtectedAppInfo(bundleID: "com.agilebits.onepassword7", displayName: "1Password 7"),
         ProtectedAppInfo(bundleID: "com.bitwarden.desktop", displayName: "Bitwarden"),
         ProtectedAppInfo(bundleID: "org.keepassxc.keepassxc", displayName: "KeePassXC"),
+        ProtectedAppInfo(bundleID: "com.markmcguill.strongbox", displayName: "Strongbox"),
+        ProtectedAppInfo(bundleID: "me.proton.pass.electron", displayName: "Proton Pass"),
+        ProtectedAppInfo(bundleID: "com.nordsec.nordpass", displayName: "NordPass"),
+        ProtectedAppInfo(bundleID: "com.yubico.yubioath", displayName: "Yubico Authenticator"),
         ProtectedAppInfo(bundleID: "com.lastpass.LastPass", displayName: "LastPass"),
         ProtectedAppInfo(bundleID: "com.dashlane.Dashlane", displayName: "Dashlane"),
         ProtectedAppInfo(bundleID: "in.sinew.Enpass-Desktop", displayName: "Enpass"),
     ]
 
+    private static let additionalProtectedBundleIDs: Set<String> = [
+        "com.markmcguill.strongbox.pro",
+        "me.proton.pass.catalyst",
+        "com.yubico.authenticator",
+        "com.1password.1password-beta",
+    ]
+
     static let defaultBlockedBundleIDs: Set<String> = Set(defaultProtectedApps.map(\.bundleID))
+        .union(additionalProtectedBundleIDs)
+
+    private struct SecretRule {
+        let marker: String
+        let regex: NSRegularExpression
+        let validator: ((String) -> Bool)?
+
+        init(_ marker: String, _ pattern: String, validator: ((String) -> Bool)? = nil) {
+            self.marker = marker
+            self.regex = try! NSRegularExpression(pattern: pattern)
+            self.validator = validator
+        }
+    }
+
+    private static let uuidRegex = try! NSRegularExpression(
+        pattern: #"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"#
+    )
+
+    private static let secretRules: [SecretRule] = [
+        SecretRule("PRIVATE KEY", #"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----"#),
+        SecretRule("sk_", #"(?<![A-Za-z0-9_])sk_(?:live|test)_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#),
+        SecretRule("sk-ant-", #"(?<![A-Za-z0-9_-])sk-ant-(?:api|admin)\d{2}-([A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])"#, validator: isHighEntropySecretBody),
+        SecretRule("sk-or-v1-", #"(?<![A-Za-z0-9_-])sk-or-v1-[0-9a-fA-F]{32,}(?![A-Za-z0-9_-])"#),
+        SecretRule("sk-proj-", #"(?<![A-Za-z0-9_-])sk-proj-([A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])"#, validator: isHighEntropySecretBody),
+        SecretRule("sk-svcacct-", #"(?<![A-Za-z0-9_-])sk-svcacct-([A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])"#, validator: isHighEntropySecretBody),
+        SecretRule("sk-", #"(?<![A-Za-z0-9_-])sk-([A-Za-z0-9]{20,})(?![A-Za-z0-9_-])"#, validator: isHighEntropySecretBody),
+        SecretRule("ghp_", #"(?<![A-Za-z0-9_])ghp_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#),
+        SecretRule("github_pat_", #"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"#),
+        SecretRule("AKIA", #"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"#),
+        SecretRule("AIza", #"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}(?![A-Za-z0-9_-])"#),
+        SecretRule("hf_", #"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#),
+        SecretRule("npm_", #"(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#),
+        SecretRule("xox", #"(?<![A-Za-z0-9_-])xox[bpa]-[A-Za-z0-9-]{16,}(?![A-Za-z0-9_-])"#),
+        SecretRule("eyJ", #"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.ey[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"#),
+    ]
+
+    private static func isHighEntropySecretBody(_ body: String) -> Bool {
+        let range = NSRange(body.startIndex..<body.endIndex, in: body)
+        if uuidRegex.firstMatch(in: body, range: range) != nil {
+            return false
+        }
+        var hasLower = false, hasUpper = false, hasDigit = false, hasSeparator = false
+        var distinct = Set<UInt8>()
+        for byte in body.utf8 {
+            distinct.insert(byte)
+            if (0x61...0x7A).contains(byte) { hasLower = true }
+            else if (0x41...0x5A).contains(byte) { hasUpper = true }
+            else if (0x30...0x39).contains(byte) { hasDigit = true }
+            else if byte == 0x2D || byte == 0x5F { hasSeparator = true }
+        }
+        guard hasDigit, (hasLower || hasUpper), distinct.count >= 8 else { return false }
+        return !hasSeparator || (hasLower && hasUpper && hasDigit)
+    }
+
+    static func containsHighConfidenceSecret(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        var fullRange: NSRange?
+        for rule in secretRules where text.contains(rule.marker) {
+            let range = fullRange ?? NSRange(text.startIndex..<text.endIndex, in: text)
+            fullRange = range
+            guard let validator = rule.validator else {
+                if rule.regex.firstMatch(in: text, range: range) != nil { return true }
+                continue
+            }
+            var matched = false
+            rule.regex.enumerateMatches(in: text, range: range) { result, _, stop in
+                guard let result, result.numberOfRanges > 1,
+                      let bodyRange = Range(result.range(at: 1), in: text) else { return }
+                if validator(String(text[bodyRange])) {
+                    matched = true
+                    stop.pointee = true
+                }
+            }
+            if matched { return true }
+        }
+        return false
+    }
+
+    static func allPasteboardTypes(in pasteboard: NSPasteboard) -> Set<String> {
+        var types = Set((pasteboard.types ?? []).map(\.rawValue))
+        if let items = pasteboard.pasteboardItems {
+            for item in items {
+                types.formUnion(item.types.map(\.rawValue))
+            }
+        }
+        return types
+    }
 
     static func resolveSourceBundleID(
         pasteboard: NSPasteboard,
@@ -83,14 +194,8 @@ enum PrivacyPolicy {
         filterSensitiveContent: Bool,
         customIgnoredBundleIDs: Set<String>
     ) -> Bool {
-        var types = Set((pasteboard.types ?? []).map(\.rawValue))
-        if let items = pasteboard.pasteboardItems {
-            for item in items {
-                types.formUnion(item.types.map(\.rawValue))
-            }
-        }
-        return shouldBlock(
-            pasteboardTypes: types,
+        shouldBlock(
+            pasteboardTypes: allPasteboardTypes(in: pasteboard),
             sourceBundleID: sourceBundleID,
             filterSensitiveContent: filterSensitiveContent,
             customIgnoredBundleIDs: customIgnoredBundleIDs
@@ -98,7 +203,7 @@ enum PrivacyPolicy {
     }
 
     static func displayName(forBundleID bundleID: String) -> String {
-        if let known = defaultProtectedApps.first(where: { $0.bundleID == bundleID }) {
+        if let known = defaultProtectedApps.first(where: { $0.bundleID.caseInsensitiveCompare(bundleID) == .orderedSame }) {
             return known.displayName
         }
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),

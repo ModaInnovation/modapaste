@@ -175,6 +175,19 @@ private struct ClipboardPreferences: View {
             }
             ModaSettingsDivider()
             ModaSettingRow(
+                tr("忽略 API 密钥与私密凭证", "Ignore API keys and private credentials"),
+                "key.slash",
+                detail: tr("自动跳过 PEM 私钥、主流 API 密钥与 JWT 令牌。",
+                           "Skips PEM private keys, common API keys, and JWT tokens.")
+            ) {
+                Toggle(
+                    tr("忽略 API 密钥与私密凭证", "Ignore API keys and private credentials"),
+                    isOn: $library.ignoreSecrets
+                )
+                .labelsHidden()
+            }
+            ModaSettingsDivider()
+            ModaSettingRow(
                 tr("默认保护的隐私应用", "Protected privacy apps"),
                 "lock.shield",
                 detail: library.filterSensitiveContent
@@ -339,30 +352,7 @@ private struct GeneralPreferences: View {
 
     var body: some View {
         ModaSettingsSection(tr("启动")) {
-            ModaSettingRow(
-                tr("登录时启动"),
-                "power",
-                detail: loginItem.requiresApproval ? tr("请在系统设置中批准登录项。") : nil
-            ) {
-                if loginItem.requiresApproval {
-                    Button(tr("前往批准"), action: loginItem.openSystemSettings)
-                        .buttonStyle(.link)
-                        .foregroundStyle(ModaTheme.accent)
-                }
-                Toggle(
-                    tr("登录时启动"),
-                    isOn: Binding(get: { loginItem.isEnabled }, set: loginItem.setEnabled)
-                )
-                .labelsHidden()
-            }
-            if let error = loginItem.lastError, !error.isEmpty {
-                Text("\(tr("请将应用放入「应用程序」后重试。")) \(error)")
-                    .font(.system(size: 12))
-                    .foregroundStyle(ModaTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, 35)
-                    .padding(.bottom, 12)
-            }
+            ModaLoginItemRow(controller: loginItem, symbol: "power")
         }
 
         ModaSettingsSection(tr("界面")) {
