@@ -206,6 +206,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     private let pasteCommandSender: () -> String?
     private let toastPresenter: (ToastNotificationPayload, (@MainActor () -> Void)?) -> Void
     private let frontmostPIDProvider: () -> pid_t?
+    private let livePasteTargetProvider: (() -> (pid: pid_t, activate: () -> Bool)?)?
     private let sleepNanoseconds: @Sendable (UInt64) async -> Void
     private let isUnitTesting: Bool
 
@@ -231,6 +232,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         pasteCommandSender: @escaping () -> String? = PasteController.sendPasteCommand,
         toastPresenter: ((ToastNotificationPayload, (@MainActor () -> Void)?) -> Void)? = nil,
         frontmostPIDProvider: @escaping () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+        livePasteTargetProvider: (() -> (pid: pid_t, activate: () -> Bool)?)? = nil,
         sleepNanoseconds: @escaping @Sendable (UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0) }
     ) {
         self.defaults = defaults
@@ -252,6 +254,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             )
         }
         self.frontmostPIDProvider = frontmostPIDProvider
+        self.livePasteTargetProvider = livePasteTargetProvider
         self.sleepNanoseconds = sleepNanoseconds
         self.isUnitTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
@@ -290,6 +293,14 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         }
         self.library.onSystemSuspend = { [weak self] in
             self?.handleSystemSuspend()
+        }
+        self.library.onItemsPruned = { [weak self] keptIDs in
+            self?.pasteStack.prune(keeping: keptIDs)
+            self?.syncQuickLookState()
+        }
+        self.library.onClearedAll = { [weak self] in
+            self?.pasteStack.reset()
+            self?.dismissQuickLook()
         }
         pasteStackCancellable = pasteStack.$items
             .combineLatest(pasteStack.$isActive)
@@ -577,10 +588,28 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func syncSelection(in results: [PasteItem]) {
+        syncQuickLookState()
         if let selectedID, results.contains(where: { $0.id == selectedID }) {
             return
         }
         selectedID = results.first?.id
+    }
+
+    func syncQuickLookState() {
+        guard let quickLookItemID else { return }
+        if !library.items.contains(where: { $0.id == quickLookItemID }) {
+            self.quickLookItemID = nil
+        }
+    }
+
+    private func activeActionItem(in results: [PasteItem]) -> PasteItem? {
+        if let quickLookItemID {
+            if let match = library.items.first(where: { $0.id == quickLookItemID }) {
+                return match
+            }
+            dismissQuickLook()
+        }
+        return selectedItem(in: results)
     }
 
     @discardableResult
@@ -605,6 +634,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         searchFieldHasTextSelection: Bool = false,
         isRepeat: Bool = false
     ) -> Bool {
+        syncQuickLookState()
         let results = currentMatches()
         let currentIndex = selectedIndex(in: results)
         guard let action = PasteKeyCommandResolver.resolve(
@@ -615,7 +645,9 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             itemCount: results.count,
             selectedIndex: currentIndex,
             searchFieldHasTextSelection: searchFieldHasTextSelection,
-            isQuickLookPresented: isQuickLookPresented
+            isQuickLookPresented: isQuickLookPresented,
+            togglePasteStackCombo: hotKeys.bindings[.togglePasteStack],
+            pasteNextFromStackCombo: hotKeys.bindings[.pasteNextFromStack]
         ) else {
             return false
         }
@@ -637,7 +669,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             }
             lastKeyboardNavigationTick &+= 1
         case .pasteSelected(let plainTextOnly):
-            guard let item = selectedItem(in: results) else { return false }
+            guard let item = activeActionItem(in: results) else { return false }
             paste(item, plainTextOnly: plainTextOnly)
         case .pasteIndex(let index):
             guard results.indices.contains(index) else { return false }
@@ -657,11 +689,11 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         case .dismissQuickLook:
             dismissQuickLook()
         case .transformSelected(let transform):
-            guard let item = selectedItem(in: results) else { return false }
+            guard let item = activeActionItem(in: results) else { return false }
             dismissQuickLook()
             pasteTransformed(item, transform: transform)
         case .enqueuePasteStackSelected:
-            guard let item = selectedItem(in: results) else { return false }
+            guard let item = activeActionItem(in: results) else { return false }
             enqueueToPasteStack(item)
         case .pasteNextFromStack:
             pasteNextFromStack()
@@ -712,7 +744,6 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     func dismissQuickLook() {
         guard quickLookItemID != nil else { return }
         quickLookItemID = nil
-        searchFocusRequestTick &+= 1
     }
 
     func handleSystemSuspend() {
@@ -748,8 +779,28 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         }
     }
 
+    private func resolveLivePasteTarget() -> (pid: pid_t?, activate: () -> Bool) {
+        if panel?.isVisible == true {
+            return (targetApp?.processIdentifier, { [weak targetApp] in targetApp?.activate(options: []) ?? false })
+        }
+        if let livePasteTargetProvider {
+            if let live = livePasteTargetProvider() {
+                return (live.pid, live.activate)
+            }
+            return (nil, { false })
+        }
+        let resolved = Self.pasteTarget(
+            frontmost: NSWorkspace.shared.frontmostApplication,
+            current: .current,
+            lastExternal: lastExternalApp,
+            ownWindowVisible: hasVisibleWindow
+        )
+        return (resolved?.processIdentifier, { [weak resolved] in resolved?.activate(options: []) ?? false })
+    }
+
     func pasteNextFromStack() {
-        executePasteNextFromStack(targetPID: targetApp?.processIdentifier, activateTarget: { [weak targetApp] in targetApp?.activate(options: []) ?? false })
+        let target = resolveLivePasteTarget()
+        executePasteNextFromStack(targetPID: target.pid, activateTarget: target.activate)
     }
 
     func executePasteNextFromStack(targetPID: pid_t?, activateTarget: @escaping () -> Bool) {
@@ -789,12 +840,14 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     private func updateStatusItemStackBadge(count: Int, isActive: Bool) {
-        guard let button = status?.button else { return }
+        guard let item = status, let button = item.button else { return }
         if count > 0 {
+            item.length = NSStatusItem.variableLength
             button.title = " \(count)"
             button.imagePosition = .imageLeading
             button.toolTip = tr("modaPaste · 粘贴栈 \(count) 项", "modaPaste · Paste Stack (\(count))")
         } else {
+            item.length = NSStatusItem.squareLength
             button.title = ""
             button.imagePosition = .imageOnly
             button.toolTip = isActive
@@ -1095,11 +1148,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         manualToastMessage: String? = nil
     ) {
         guard let targetPID else {
-            if let manualToastMessage {
-                toastPresenter(ToastNotificationPayload(symbol: "doc.on.clipboard", message: manualToastMessage, tone: .info, actionTitle: nil, duration: 1.6), nil)
-            } else {
-                showCopiedManualPasteToast()
-            }
+            toastPresenter(ToastNotificationPayload(symbol: "doc.on.clipboard", message: manualToastMessage ?? tr("已复制到剪贴板 · 按 ⌘V 粘贴", "Copied to clipboard · Press ⌘V to paste"), tone: .info, actionTitle: nil, duration: manualToastMessage == nil ? 1.4 : 1.6), nil)
             return
         }
         refreshPasteAccess()
@@ -1131,7 +1180,11 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
                 event: "auto_paste_activate_failed",
                 fields: ["kind": kind.rawValue]
             )
-            showCopiedManualPasteToast()
+            if let manualToastMessage {
+                showBriefToast("doc.on.clipboard", manualToastMessage, tone: .info, duration: 1.6)
+            } else {
+                showCopiedManualPasteToast()
+            }
             return
         }
 
@@ -1158,7 +1211,11 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
                     event: "auto_paste_focus_timeout",
                     fields: ["kind": kind.rawValue]
                 )
-                self.showCopiedManualPasteToast()
+                if let manualToastMessage {
+                    self.showBriefToast("doc.on.clipboard", manualToastMessage, tone: .info, duration: 1.6)
+                } else {
+                    self.showCopiedManualPasteToast()
+                }
                 return
             }
             await self.sleepNanoseconds(settleDelay)
@@ -1169,14 +1226,18 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
                     event: "auto_paste_focus_lost",
                     fields: ["kind": kind.rawValue]
                 )
-                self.showCopiedManualPasteToast()
+                if let manualToastMessage {
+                    self.showBriefToast("doc.on.clipboard", manualToastMessage, tone: .info, duration: 1.6)
+                } else {
+                    self.showCopiedManualPasteToast()
+                }
                 return
             }
-            self.performAutoPasteCommand(kind: kind)
+            self.performAutoPasteCommand(kind: kind, manualToastMessage: manualToastMessage)
         }
     }
 
-    func performAutoPasteCommand(kind: ClipboardKind) {
+    func performAutoPasteCommand(kind: ClipboardKind, manualToastMessage: String? = nil) {
         if let failureReason = pasteCommandSender() {
             diagnostics.error(
                 category: "paste",
@@ -1186,7 +1247,11 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
                     "reason": failureReason,
                 ]
             )
-            showCopiedManualPasteToast()
+            if let manualToastMessage {
+                showBriefToast("doc.on.clipboard", manualToastMessage, tone: .info, duration: 1.6)
+            } else {
+                showCopiedManualPasteToast()
+            }
         }
     }
 

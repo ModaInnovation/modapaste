@@ -18,7 +18,7 @@ enum PasteHotKeyAction: String, CaseIterable, HotKeyAction {
 
     static let defaultTogglePasteStackCombo = KeyCombo(
         code: UInt32(kVK_ANSI_C),
-        modifiers: UInt32(shiftKey | cmdKey),
+        modifiers: UInt32(optionKey | shiftKey | cmdKey),
         name: "C"
     )
 
@@ -281,7 +281,9 @@ enum PasteKeyCommandResolver {
         itemCount: Int,
         selectedIndex: Int?,
         searchFieldHasTextSelection: Bool = false,
-        isQuickLookPresented: Bool = false
+        isQuickLookPresented: Bool = false,
+        togglePasteStackCombo: KeyCombo? = PasteHotKeyAction.defaultTogglePasteStackCombo,
+        pasteNextFromStackCombo: KeyCombo? = PasteHotKeyAction.defaultPasteNextFromStackCombo
     ) -> PasteKeyAction? {
         if hasMarkedText {
             return nil
@@ -307,32 +309,21 @@ enum PasteKeyCommandResolver {
             return itemCount > 0 ? .toggleQuickLook : nil
         }
 
+        if let combo = togglePasteStackCombo, combo.code == UInt32(keyCode), combo.modifierFlags == modifiers {
+            return itemCount > 0 ? .enqueuePasteStackSelected : nil
+        }
+
+        if let combo = pasteNextFromStackCombo, combo.code == UInt32(keyCode), combo.modifierFlags == modifiers {
+            return .pasteNextFromStack
+        }
+
         if modifiers == [.command, .shift] {
             switch keyCode {
             case UInt16(kVK_ANSI_J): return itemCount > 0 ? .transformSelected(.formatJSON) : nil
             case UInt16(kVK_ANSI_A): return itemCount > 0 ? .transformSelected(.stripANSI) : nil
             case UInt16(kVK_ANSI_R): return itemCount > 0 ? .transformSelected(.redactSecrets) : nil
-            case UInt16(kVK_ANSI_C): return itemCount > 0 ? .enqueuePasteStackSelected : nil
             default: break
             }
-        }
-
-        if modifiers == [.option, .shift, .command], keyCode == UInt16(kVK_ANSI_V) {
-            return .pasteNextFromStack
-        }
-
-        if keyCode == UInt16(kVK_Tab) {
-            if modifiers.isEmpty {
-                return .cycleFilter(forward: true)
-            }
-            if modifiers == [.shift] {
-                return .cycleFilter(forward: false)
-            }
-            return nil
-        }
-
-        if modifiers == [.command], keyCode == UInt16(kVK_ANSI_Comma) {
-            return .openSettings
         }
 
         let isUp = (keyCode == UInt16(kVK_UpArrow) && modifiers.isEmpty)
@@ -359,6 +350,25 @@ enum PasteKeyCommandResolver {
                 return itemCount > 0 ? .pasteSelected(plainTextOnly: true) : nil
             }
             return nil
+        }
+
+        // Isolate background panel shortcuts while Quick Look modal is open (lets ⌘C copy selected preview text).
+        if isQuickLookPresented {
+            return nil
+        }
+
+        if keyCode == UInt16(kVK_Tab) {
+            if modifiers.isEmpty {
+                return .cycleFilter(forward: true)
+            }
+            if modifiers == [.shift] {
+                return .cycleFilter(forward: false)
+            }
+            return nil
+        }
+
+        if modifiers == [.command], keyCode == UInt16(kVK_ANSI_Comma) {
+            return .openSettings
         }
 
         if modifiers == [.command] {
@@ -623,7 +633,11 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
 
     func matches(_ query: String) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || searchableText.localizedCaseInsensitiveContains(trimmed)
+        guard !trimmed.isEmpty else { return true }
+        let haystack = searchableText
+        return trimmed.split(whereSeparator: \.isWhitespace).allSatisfy {
+            haystack.localizedCaseInsensitiveContains($0)
+        }
     }
 
     /// Global sorting invariant: `(is_pinned DESC, last_used_at DESC)` with deterministic tie-breakers.

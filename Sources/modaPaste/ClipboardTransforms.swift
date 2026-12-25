@@ -38,7 +38,7 @@ struct ClipboardTransformOutcome: Equatable, Sendable {
 
 enum ClipboardTransforms {
     private static let ansiRegex = try! NSRegularExpression(
-        pattern: #"\u001B\[[0-?]*[ -/]*[@-~]|\u009B[0-?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)|\u009D[^\u0007\u009C]*(?:\u0007|\u009C)|\u001B[PX^_][^\u001B]*\u001B\\|\u001B[()][A-Za-z0-9]|\u001B[@-Z\\-_]"#
+        pattern: #"\u001B\[[0-?]*+[ -/]*+[@-~]|\u009B[0-?]*+[ -/]*+[@-~]|\u001B\][^\u0007\u001B\u009C]*+(?:\u0007|\u001B\\|\u009C)|\u009D[^\u0007\u001B\u009C\u009D]*+(?:\u0007|\u001B\\|\u009C)|\u001B[PX^_][^\u001B\u009C]*+(?:\u001B\\|\u009C)|\u001B[()][A-Za-z0-9]|\u001B[@-Z\\-_]"#
     )
 
     static func looksLikeJSON(_ text: String) -> Bool {

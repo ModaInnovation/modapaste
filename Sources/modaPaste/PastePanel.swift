@@ -141,7 +141,8 @@ struct PastePanelView: View {
         .foregroundStyle(ModaTheme.textPrimary)
         .tint(ModaTheme.accentFill)
         .onAppear {
-            searching = !controller.isQuickLookPresented
+            controller.syncQuickLookState()
+            searching = (quickLookItem == nil)
             pointerTracker.start()
             controller.syncSelection(in: results)
         }
@@ -149,28 +150,33 @@ struct PastePanelView: View {
             pointerTracker.stop()
         }
         .onChange(of: controller.searchFocusRequestTick) {
-            if !controller.isQuickLookPresented {
+            if quickLookItem == nil {
                 searching = true
             }
         }
         .onChange(of: controller.quickLookItemID) {
             searching = (controller.quickLookItemID == nil)
         }
+        .onChange(of: library.items.map(\.id)) {
+            controller.syncQuickLookState()
+            searching = !controller.isQuickLookPresented
+        }
         .onChange(of: controller.query) {
             pointerTracker.suppressHover()
             controller.selectedID = searchMatches.first?.item.id
-            searching = !controller.isQuickLookPresented
+            searching = (quickLookItem == nil)
         }
         .onChange(of: controller.filter) {
             pointerTracker.suppressHover()
             controller.selectedID = searchMatches.first?.item.id
-            searching = !controller.isQuickLookPresented
+            searching = (quickLookItem == nil)
         }
         .onChange(of: results.map(\.id)) {
             controller.syncSelection(in: results)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             guard note.object is PastePanel else { return }
+            controller.syncQuickLookState()
             pointerTracker.start()
             searching = !controller.isQuickLookPresented
             controller.syncSelection(in: searchMatches.map(\.item))
@@ -371,6 +377,7 @@ struct PastePanelView: View {
                                     index: index,
                                     selected: item.id == selectedID,
                                     highlightRanges: match.highlightRanges,
+                                    matchedTitle: match.matchedTitle,
                                     controller: controller,
                                     library: library,
                                     onSelectFromPointer: {
@@ -520,7 +527,7 @@ struct PastePanelView: View {
                 HStack(spacing: 10) {
                     shortcutHint("↩", tr("粘贴", "Paste"))
                     shortcutHint("⇧↩", tr("纯文本", "Plain"))
-                    shortcutHint("⌘Y", tr("预览", "Look"))
+                    shortcutHint("⌘Y", tr("预览", "Quick Look"))
                     shortcutHint("⌘C", tr("复制", "Copy"))
                     shortcutHint("⌘P", tr("置顶", "Pin"))
                 }
@@ -567,6 +574,7 @@ private struct PasteRow: View {
     let index: Int
     let selected: Bool
     let highlightRanges: [Range<String.Index>]
+    let matchedTitle: String
     let controller: PasteController
     let library: ClipboardLibrary
     let onSelectFromPointer: () -> Void
@@ -585,9 +593,14 @@ private struct PasteRow: View {
         item.listDisplayTitle
     }
 
+    private var hasValidHighlights: Bool {
+        !highlightRanges.isEmpty && matchedTitle == rowTitle
+    }
+
     private var highlightedTitle: AttributedString {
         let title = rowTitle
         var attr = AttributedString(title)
+        guard matchedTitle == title else { return attr }
         for range in highlightRanges where range.lowerBound >= title.startIndex && range.upperBound <= title.endIndex {
             if let attrRange = Range(range, in: attr) {
                 attr[attrRange].foregroundColor = ModaTheme.accentText
@@ -619,7 +632,7 @@ private struct PasteRow: View {
             leadingVisual
                 .frame(width: 28)
 
-            Text(highlightRanges.isEmpty ? AttributedString(rowTitle) : highlightedTitle)
+            Text(hasValidHighlights ? highlightedTitle : AttributedString(rowTitle))
                 .font(.system(size: 13, weight: selected ? .medium : .regular))
                 .foregroundStyle(ModaTheme.textPrimary)
                 .lineLimit(1)
@@ -822,10 +835,11 @@ private struct PasteRow: View {
             Label(tr("快速预览 (⌘Y)", "Quick Look (⌘Y)"), systemImage: "eye")
         }
 
+        let stackShortcut = controller.hotKeys.bindings[.togglePasteStack].map { " (\($0.display))" } ?? ""
         Button {
             controller.enqueueToPasteStack(item)
         } label: {
-            Label(tr("加入粘贴栈 (⇧⌘C)", "Add to Paste Stack (⇧⌘C)"), systemImage: "square.stack.3d.up")
+            Label(tr("加入粘贴栈\(stackShortcut)", "Add to Paste Stack\(stackShortcut)"), systemImage: "square.stack.3d.up")
         }
 
         if item.kind == .text || item.kind == .link || item.kind == .color {

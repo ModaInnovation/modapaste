@@ -32,7 +32,7 @@ struct QuickLookPreviewModel: Equatable, Sendable {
             let mode: QuickLookContentMode = item.looksLikeCode ? .code(item.previewText) : .plainText(item.previewText)
             return .init(itemID: item.id, title: item.listDisplayTitle, kindBadge: badge, mode: mode, metricSummary: metric, sourceLabel: source, isTruncated: truncated)
         case .link:
-            return .init(itemID: item.id, title: item.linkDomainSummary ?? item.listDisplayTitle, kindBadge: item.kind.title, mode: .link(url: item.linkURL, text: item.text), metricSummary: tr("\(item.charCount) 字符", "\(item.charCount) chars"), sourceLabel: source, isTruncated: false)
+            return .init(itemID: item.id, title: item.linkDomainSummary ?? item.listDisplayTitle, kindBadge: item.kind.title, mode: .link(url: item.linkURL, text: item.previewText), metricSummary: tr("\(item.charCount) 字符", "\(item.charCount) chars"), sourceLabel: source, isTruncated: truncated)
         case .image:
             return .init(itemID: item.id, title: item.title, kindBadge: item.kind.title, mode: .image(dimensions: item.dimensionsLabel), metricSummary: item.dimensionsLabel ?? tr("图片", "Image"), sourceLabel: source, isTruncated: false)
         case .color:
@@ -42,6 +42,17 @@ struct QuickLookPreviewModel: Equatable, Sendable {
             let n = item.filePaths.count
             return .init(itemID: item.id, title: item.title, kindBadge: item.kind.title, mode: .files(item.filePaths), metricSummary: tr("\(n) 个文件", n == 1 ? "1 file" : "\(n) files"), sourceLabel: source, isTruncated: false)
         }
+    }
+
+    static func resolveImageURL(for item: PasteItem, store: HistoryStore) -> URL? {
+        guard item.kind == .image, let path = item.imageBlobPath else { return nil }
+        return store.blobURL(for: path)
+    }
+
+    static func loadImage(for item: PasteItem, store: HistoryStore) async -> (loaded: QuickLookLoadedImage?, finishedID: UUID) {
+        guard let url = resolveImageURL(for: item, store: store) else { return (nil, item.id) }
+        let loaded = await Task.detached(priority: .userInitiated) { loadImagePreservingColorSpace(from: url) }.value
+        return (loaded, item.id)
     }
 
     static func loadImagePreservingColorSpace(from url: URL) -> QuickLookLoadedImage? {
@@ -67,9 +78,16 @@ struct QuickLookOverlayView: View {
     let item: PasteItem, controller: PasteController, library: ClipboardLibrary
     @ViewState private var loadedImage: QuickLookLoadedImage?
     @ViewState private var loadedImageID: UUID?
+    @ViewState private var cachedModel: QuickLookPreviewModel?
+    @ViewState private var cachedModelKey = ""
+
+    private var modelKey: String {
+        "\(item.id.uuidString)-\(item.contentHash)-\(ModaLocale.shared.language.rawValue)"
+    }
 
     var body: some View {
-        let preview = QuickLookPreviewModel.make(for: item)
+        let currentKey = modelKey
+        let preview = (cachedModelKey == currentKey ? cachedModel : nil) ?? QuickLookPreviewModel.make(for: item)
         ZStack {
             Color.black.opacity(0.28).ignoresSafeArea().onTapGesture { controller.dismissQuickLook() }
             VStack(spacing: 0) {
@@ -84,11 +102,15 @@ struct QuickLookOverlayView: View {
             .shadow(color: .black.opacity(0.22), radius: 22, y: 10)
             .padding(16)
         }
+        .task(id: currentKey) {
+            cachedModel = QuickLookPreviewModel.make(for: item)
+            cachedModelKey = currentKey
+        }
         .task(id: "\(library.persistsHistory)-\(item.id.uuidString)-\(item.imageBlobPath ?? "")") {
             loadedImage = nil; loadedImageID = nil
-            guard item.kind == .image, let path = item.imageBlobPath, let url = library.activeStore.blobURL(for: path) else { return }
-            let loaded = await Task.detached(priority: .userInitiated) { QuickLookPreviewModel.loadImagePreservingColorSpace(from: url) }.value
-            if !Task.isCancelled { loadedImage = loaded; loadedImageID = item.id }
+            guard item.kind == .image else { return }
+            let result = await QuickLookPreviewModel.loadImage(for: item, store: library.activeStore)
+            if !Task.isCancelled { loadedImage = result.loaded; loadedImageID = result.finishedID }
         }
     }
 
@@ -130,6 +152,10 @@ struct QuickLookOverlayView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(verbatim: text).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(ModaTheme.accentText).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    if preview.isTruncated {
+                        Text(tr("仅预览前 \(PasteItem.previewTextLimit) 个字符，粘贴时仍为全文。", "Showing the first \(PasteItem.previewTextLimit) characters. Pasting uses the full text."))
+                            .font(.system(size: 11.5)).foregroundStyle(ModaTheme.textSecondary)
+                    }
                     if url != nil { Button(tr("打开链接", "Open Link")) { controller.openLink(item) }.buttonStyle(ActionStyle(size: .small)) }
                 }.padding(14)
             }
@@ -153,7 +179,9 @@ struct QuickLookOverlayView: View {
         case .files(let paths):
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(paths, id: \.self) { Text(verbatim: $0).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(ModaTheme.textPrimary).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                    ForEach(Array(paths.enumerated()), id: \.offset) { _, path in
+                        Text(verbatim: path).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(ModaTheme.textPrimary).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     if !paths.isEmpty { Button(tr("在访达中显示", "Reveal in Finder")) { controller.revealInFinder(item) }.buttonStyle(ActionStyle(size: .small)).padding(.top, 6) }
                 }.padding(14)
             }
@@ -177,14 +205,14 @@ struct QuickLookOverlayView: View {
         HStack(spacing: 8) {
             Text(verbatim: preview.sourceLabel).font(.system(size: 11)).foregroundStyle(ModaTheme.textSecondary).lineLimit(1)
             Text("·").foregroundStyle(ModaTheme.textTertiary)
-            Text(verbatim: preview.metricSummary).font(.system(size: 11)).monospacedDigit().foregroundStyle(ModaTheme.textTertiary)
+            Text(verbatim: preview.metricSummary).font(.system(size: 11)).monospacedDigit().foregroundStyle(ModaTheme.textTertiary).lineLimit(1)
             if let size = loadedImage?.byteSize {
                 Text("·").foregroundStyle(ModaTheme.textTertiary)
-                Text(verbatim: ByteCountFormatter.string(fromByteCount: size, countStyle: .file)).font(.system(size: 11)).monospacedDigit().foregroundStyle(ModaTheme.textTertiary)
+                Text(verbatim: ByteCountFormatter.string(fromByteCount: size, countStyle: .file)).font(.system(size: 11)).monospacedDigit().foregroundStyle(ModaTheme.textTertiary).lineLimit(1)
             }
             Spacer(minLength: 8)
-            Text(item.lastUsedAt, format: .dateTime.month().day().hour().minute()).font(.system(size: 11)).monospacedDigit().foregroundStyle(ModaTheme.textTertiary)
-            Text(tr("Esc / ⌘Y / 空格 关闭", "Esc / ⌘Y / Space to close")).font(.system(size: 10.5)).foregroundStyle(ModaTheme.textTertiary)
+            Text(item.lastUsedAt, format: .dateTime.month().day().hour().minute()).font(.system(size: 11)).monospacedDigit().foregroundStyle(ModaTheme.textTertiary).lineLimit(1)
+            Text(tr("Esc / ⌘Y / 空格 关闭", "Esc / ⌘Y / Space to close")).font(.system(size: 10.5)).foregroundStyle(ModaTheme.textTertiary).lineLimit(1)
         }.padding(.horizontal, 12).frame(height: 30)
     }
 }

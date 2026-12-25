@@ -306,7 +306,8 @@ struct Wave3BFeaturesTests {
         #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_ANSI_J), modifiers: [.command, .shift], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0) == .transformSelected(.formatJSON))
         #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_ANSI_A), modifiers: [.command, .shift], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0) == .transformSelected(.stripANSI))
         #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_ANSI_R), modifiers: [.command, .shift], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0) == .transformSelected(.redactSecrets))
-        #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_ANSI_C), modifiers: [.command, .shift], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0) == .enqueuePasteStackSelected)
+        #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_ANSI_C), modifiers: [.command, .shift], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0) == nil)
+        #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_ANSI_C), modifiers: [.option, .shift, .command], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0) == .enqueuePasteStackSelected)
         #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_ANSI_V), modifiers: [.option, .shift, .command], hasMarkedText: false, hasQuery: false, itemCount: 0, selectedIndex: nil) == .pasteNextFromStack)
 
         // Preview model modes
@@ -376,5 +377,224 @@ struct Wave3BFeaturesTests {
         for (z, e) in zip(zh, en) {
             #expect(!z.isEmpty && !e.isEmpty && z != e)
         }
+    }
+
+    // MARK: - Blind Review Regressions
+
+    @MainActor
+    @Test("P0-1 & P0-2: Live paste target resolution for closed panel and Option+Shift+Command+C default with migration")
+    func livePasteTargetAndHotKeyMigration() async throws {
+        let suite = "modaPaste.tests.w3b.p0.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let (store, dir) = try makeStore("p0")
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally(); defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+
+        #expect(PasteHotKeyAction.defaultTogglePasteStackCombo.display == "⌥⇧⌘C")
+        #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_ANSI_C), modifiers: [.command, .shift], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0) == nil)
+        #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_ANSI_C), modifiers: [.option, .shift, .command], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0) == .enqueuePasteStackSelected)
+
+        // Pre-existing v0.3.4 togglePanel binding survives one-time Wave 3B migration, while clears persist.
+        let customToggle = KeyCombo(code: UInt32(kVK_ANSI_K), modifiers: UInt32(controlKey | optionKey), name: "K")
+        let encoded = try JSONEncoder().encode([PasteHotKeyAction.togglePanel: customToggle])
+        defaults.set(encoded, forKey: PasteHotKeyAction.storageKey)
+        let migrated = PasteHotKeyAction.makeCenter(defaults: defaults, backend: NoopHotKeyBackend())
+        #expect(migrated.bindings[.togglePanel] == customToggle)
+        #expect(migrated.bindings[.togglePasteStack] == PasteHotKeyAction.defaultTogglePasteStackCombo)
+        #expect(migrated.bindings[.pasteNextFromStack] == PasteHotKeyAction.defaultPasteNextFromStackCombo)
+        #expect(migrated.assign(nil, to: .togglePasteStack))
+        let reloaded = PasteHotKeyAction.makeCenter(defaults: defaults, backend: NoopHotKeyBackend())
+        #expect(reloaded.bindings[.togglePasteStack] == nil)
+
+        // pasteNextFromStack() without opening PastePanel resolves live target PID and activates it.
+        var activated = 0, sent = 0
+        let livePID: pid_t = 7777
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb)
+        let controller = PasteController(
+            library: library,
+            hotKeys: migrated,
+            defaults: defaults,
+            postEventPreflight: { true },
+            pasteCommandSender: { sent += 1; return nil },
+            toastPresenter: { _, _ in },
+            frontmostPIDProvider: { livePID },
+            livePasteTargetProvider: { (livePID, { activated += 1; return true }) },
+            sleepNanoseconds: { _ in }
+        )
+        controller.pasteStack.enqueue(PasteItem(kind: .text, text: "Queued live"))
+        controller.pasteNextFromStack()
+        for _ in 0..<20 where sent == 0 { await Task.yield() }
+        #expect(pb.string(forType: .string) == "Queued live")
+        #expect(activated == 1 && sent == 1)
+    }
+
+    @Test("P1-1: ANSI stripping stays linear on 20k repeated U+009D and terminates on C1 ST")
+    func ansiLinearPerformanceAndC1ST() {
+        let osc7 = "\u{001B}]8;;https://example.com\u{009C}link\u{001B}]8;;\u{009C}"
+        let osc8 = "\u{009D}0;title\u{009C}body"
+        #expect(ClipboardTransforms.stripANSI(osc7) == "link")
+        #expect(ClipboardTransforms.stripANSI(osc8) == "body")
+
+        let hostile = String(repeating: "\u{009D}", count: 20_000) + "tail"
+        let start = ProcessInfo.processInfo.systemUptime
+        let out = ClipboardTransforms.stripANSI(hostile)
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        #expect(out == hostile)
+        #expect(elapsed < 0.5)
+    }
+
+    @MainActor
+    @Test("P1-2: delete, clearUnpinned, trim, and clearAll prune or reset PasteStack")
+    func pasteStackPruningOnMutations() throws {
+        let suite = "modaPaste.tests.w3b.prune.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let (store, dir) = try makeStore("prune")
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store)
+        let controller = PasteController(library: library, hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: NoopHotKeyBackend()), defaults: defaults, postEventPreflight: { false }, toastPresenter: { _, _ in })
+
+        let pinned = PasteItem(kind: .text, text: "keep pinned", isPinned: true)
+        let unpinned = PasteItem(kind: .text, text: "drop unpinned")
+        let deleted = PasteItem(kind: .text, text: "delete me")
+        [pinned, unpinned, deleted].forEach { library.add($0); controller.pasteStack.enqueue($0) }
+        controller.delete(deleted)
+        #expect(!controller.pasteStack.items.contains { $0.id == deleted.id })
+
+        library.clearUnpinned()
+        #expect(controller.pasteStack.items.map(\.id) == [pinned.id])
+
+        // Lowering capacity trims older unpinned items from pasteStack as well.
+        let now = Date()
+        let overflow = (0..<25).map { PasteItem(kind: .text, text: "t\($0)", createdAt: now.addingTimeInterval(Double($0)), lastUsedAt: now.addingTimeInterval(Double($0))) }
+        overflow.forEach { library.add($0); controller.pasteStack.enqueue($0) }
+        library.capacity = 20
+        let liveIDs = Set(library.items.map(\.id))
+        #expect(controller.pasteStack.items.allSatisfy { liveIDs.contains($0.id) })
+
+        library.clearAll()
+        #expect(controller.pasteStack.isEmpty && !controller.pasteStack.isActive)
+    }
+
+    @Test("P1-3: FuzzySearch finds matches past 2048 chars and misses fast over 500 long items")
+    func fuzzySearchFullTextAndMissLatency() {
+        let needle = "DEEP_NEEDLE_4096"
+        let longItem = PasteItem(kind: .text, text: String(repeating: "a", count: 4096) + " " + needle)
+        let hits = FuzzySearch.search(items: [longItem], query: "deep_needle_4096", filter: .all)
+        #expect(hits.map(\.item.id) == [longItem.id])
+        #expect(hits[0].highlightRanges.isEmpty)
+
+        let body = String(repeating: "lorem ipsum dolor sit amet ", count: 120)
+        let pool = (0..<500).map { PasteItem(kind: .text, text: "\($0) \(body)") }
+        let start = ProcessInfo.processInfo.systemUptime
+        let miss = FuzzySearch.search(items: pool, query: "zzzzqqqxxx", filter: .all)
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        #expect(miss.isEmpty)
+        #expect(elapsed < 0.5)
+    }
+
+    @MainActor
+    @Test("P1-4: Search cache invalidates on locale switch and keeps matchedTitle aligned")
+    func searchCacheLocaleSwitch() throws {
+        let original = ModaLocale.shared.preference
+        defer { ModaLocale.shared.preference = original }
+        let suite = "modaPaste.tests.w3b.locale.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let (store, dir) = try makeStore("locale")
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store)
+        let img = PasteItem(kind: .image, text: "", pixelWidth: 100, pixelHeight: 50)
+        library.add(img)
+
+        ModaLocale.shared.preference = .chinese
+        let zhHits = library.searchMatches(query: "图片", filter: .all)
+        #expect(zhHits.map(\.item.id) == [img.id])
+        #expect(zhHits[0].matchedTitle.contains("图片"))
+
+        ModaLocale.shared.preference = .english
+        let enHits = library.searchMatches(query: "Image", filter: .all)
+        #expect(enHits.map(\.item.id) == [img.id])
+        #expect(enHits[0].matchedTitle == img.listDisplayTitle)
+        #expect(enHits[0].matchedTitle.contains("Image"))
+    }
+
+    @MainActor
+    @Test("P1-5 & P1-6: Quick Look preserves scroll tick, isolates background shortcuts, and clears phantom state")
+    func quickLookIsolationScrollAndPhantomState() throws {
+        let isolatedKeys: [(Int, NSEvent.ModifierFlags)] = [
+            (kVK_Tab, []), (kVK_Tab, [.shift]), (kVK_ANSI_1, [.command]), (kVK_ANSI_9, [.command]),
+            (kVK_ANSI_C, [.command]), (kVK_ANSI_P, [.command]), (kVK_Delete, [.command]), (kVK_ANSI_Comma, [.command]),
+        ]
+        for (code, mods) in isolatedKeys {
+            #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(code), modifiers: mods, hasMarkedText: false, hasQuery: false, itemCount: 9, selectedIndex: 0, isQuickLookPresented: true) == nil)
+        }
+
+        let suite = "modaPaste.tests.w3b.qliso.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let (store, dir) = try makeStore("qliso")
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+        let library = ClipboardLibrary(defaults: defaults, store: store)
+        let item = PasteItem(kind: .text, text: "hello")
+        library.add(item)
+        let controller = PasteController(library: library, hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: NoopHotKeyBackend()), defaults: defaults, postEventPreflight: { false }, toastPresenter: { _, _ in })
+
+        controller.toggleQuickLook(for: item)
+        let tickBefore = controller.searchFocusRequestTick
+        controller.dismissQuickLook()
+        #expect(controller.searchFocusRequestTick == tickBefore)
+
+        controller.toggleQuickLook(for: item)
+        library.clearAll()
+        #expect(!controller.isQuickLookPresented && controller.quickLookItemID == nil)
+    }
+
+    @MainActor
+    @Test("P2-1, P2-3 & P2-4: Missing image blob finishes loading, multi-term matches, non-persistent dedup, and manual toast forwarding")
+    func p2Regressions() async throws {
+        let suite = "modaPaste.tests.w3b.p2.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let (store, dir) = try makeStore("p2")
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally(); defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+
+        // P2-1: Missing/invalid imageBlobPath resolves to (nil, item.id) cleanly.
+        let missingImg = PasteItem(kind: .image, text: "", imageBlobPath: nil)
+        #expect(QuickLookPreviewModel.resolveImageURL(for: missingImg, store: store) == nil)
+        let loaded = await QuickLookPreviewModel.loadImage(for: missingImg, store: store)
+        #expect(loaded.loaded == nil && loaded.finishedID == missingImg.id)
+
+        // P2-3: Multi-term non-persistent fallback matches terms in any order.
+        let note = PasteItem(kind: .text, text: "beta follows alpha")
+        #expect(note.matches("alpha beta"))
+        #expect(!note.matches("alpha gamma"))
+
+        // P2-4: Non-persistent dedup emits merged item with updated fields.
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb)
+        library.persistsHistory = false
+        var captured: PasteItem?
+        library.onItemCaptured = { captured = $0 }
+        let t0 = Date(timeIntervalSince1970: 100), t1 = Date(timeIntervalSince1970: 200)
+        library.add(PasteItem(kind: .text, text: "dup-note", sourceApp: "Old", createdAt: t0, lastUsedAt: t0))
+        library.add(PasteItem(kind: .text, text: "dup-note", sourceApp: "New", createdAt: t1, lastUsedAt: t1), notifyCapture: true)
+        #expect(captured?.sourceApp == "New" && captured?.lastUsedAt == t1)
+
+        // P2-4: deliverPreparedClipboard forwards manualToastMessage on activation failure and focus timeout.
+        var toasts: [ToastNotificationPayload] = []
+        let controller = PasteController(
+            library: library,
+            hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: NoopHotKeyBackend()),
+            defaults: defaults,
+            postEventPreflight: { true },
+            toastPresenter: { payload, _ in toasts.append(payload) },
+            frontmostPIDProvider: { 1 },
+            sleepNanoseconds: { _ in }
+        )
+        let jsonItem = PasteItem(kind: .text, text: "{\"a\":1}")
+        controller.executeTransformedPaste(jsonItem, transform: .formatJSON, targetPID: 99, activateTarget: { false })
+        #expect(toasts.last?.message.contains("JSON") == true)
+        controller.executeTransformedPaste(jsonItem, transform: .formatJSON, targetPID: 99, activateTarget: { true })
+        for _ in 0..<30 where toasts.count < 2 { await Task.yield() }
+        #expect(toasts.count == 2 && toasts.last?.message.contains("JSON") == true)
     }
 }

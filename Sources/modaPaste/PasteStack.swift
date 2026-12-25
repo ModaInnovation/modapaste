@@ -43,6 +43,8 @@ final class PasteStack: ObservableObject {
     func cancel() { reset() }
     func reset() { isActive = false; items.removeAll() }
     func clear() { items.removeAll() }
+    func remove(id: UUID) { items.removeAll { $0.id == id } }
+    func prune(keeping validIDs: Set<UUID>) { items.removeAll { !validIDs.contains($0.id) } }
 
     @discardableResult
     func enqueue(_ item: PasteItem, filterSensitiveContent: Bool = true, ignoreSecrets: Bool = true, customIgnoredBundleIDs: Set<String> = []) -> Bool {

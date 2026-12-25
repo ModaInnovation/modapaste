@@ -90,7 +90,7 @@ private struct ClipboardPreferences: View {
     @ViewState private var showProtectedApps = false
 
     var body: some View {
-        ModaSettingsSection(tr("快捷键", "Shortcut")) {
+        ModaSettingsSection(tr("快捷键", "Shortcuts")) {
             ModaHotKeyRow(
                 action: .togglePanel,
                 symbol: "keyboard",

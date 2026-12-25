@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import ModaAppCore
 
 @MainActor
 final class ClipboardLibrary: ObservableObject {
@@ -108,6 +109,7 @@ final class ClipboardLibrary: ObservableObject {
         let version: Int
         let persistsHistory: Bool
         let fuzzyLimit: Int
+        let language: ModaLanguage
     }
 
     let store: HistoryStore
@@ -121,6 +123,8 @@ final class ClipboardLibrary: ObservableObject {
     }
     var onItemCaptured: ((PasteItem) -> Void)?
     var onSystemSuspend: (() -> Void)?
+    var onItemsPruned: ((Set<UUID>) -> Void)?
+    var onClearedAll: (() -> Void)?
 
     var activeStore: HistoryStore {
         persistsHistory ? store : sessionStore
@@ -374,7 +378,7 @@ final class ClipboardLibrary: ObservableObject {
         if trimmed.isEmpty {
             return items
                 .filter { FuzzySearch.matchesFilter($0, filter: filter) }
-                .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: []) }
+                .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: [], matchedTitle: $0.listDisplayTitle) }
         }
 
         let key = SearchCacheKey(
@@ -382,7 +386,8 @@ final class ClipboardLibrary: ObservableObject {
             filter: filter,
             version: libraryVersion,
             persistsHistory: persistsHistory,
-            fuzzyLimit: fuzzySearchLimit
+            fuzzyLimit: fuzzySearchLimit,
+            language: ModaLocale.shared.language
         )
         if cachedSearchKey == key {
             return cachedSearchMatches
@@ -400,11 +405,11 @@ final class ClipboardLibrary: ObservableObject {
             )
         } else if persistsHistory {
             results = store.search(query: trimmed, filter: filter)
-                .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: []) }
+                .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: [], matchedTitle: $0.listDisplayTitle) }
         } else {
             results = items
                 .filter { FuzzySearch.matchesFilter($0, filter: filter) && $0.matches(trimmed) }
-                .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: []) }
+                .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: [], matchedTitle: $0.listDisplayTitle) }
         }
         cachedSearchKey = key
         cachedSearchMatches = results
@@ -432,6 +437,7 @@ final class ClipboardLibrary: ObservableObject {
             sessionStore.deleteUnreferencedBlobs(relativePaths: removed, keeping: remainingRefs)
             thumbnailCache.evict(paths: removed)
         }
+        onItemsPruned?(Set(items.map(\.id)))
     }
 
     /// 改用新的上限后会被删除的未置顶记录数。
@@ -453,6 +459,7 @@ final class ClipboardLibrary: ObservableObject {
             sessionStore.deleteUnreferencedBlobs(relativePaths: removed, keeping: remainingRefs)
             thumbnailCache.evict(paths: removed)
         }
+        onItemsPruned?(Set(items.map(\.id)))
     }
 
     func clearAll() {
@@ -464,6 +471,7 @@ final class ClipboardLibrary: ObservableObject {
             sessionStore.clearAll()
         }
         thumbnailCache.evictAll()
+        onClearedAll?()
     }
 
     func syncPasteboardChangeCount() {
@@ -605,6 +613,7 @@ final class ClipboardLibrary: ObservableObject {
             storedItem = item
         }
 
+        var capturedItem = storedItem
         if let existing = items.firstIndex(where: { $0.id == storedItem.id || $0.contentHash == storedItem.contentHash }) {
             if persistsHistory {
                 items[existing] = storedItem
@@ -622,6 +631,7 @@ final class ClipboardLibrary: ObservableObject {
                 updated.colorHex = item.colorHex ?? updated.colorHex
                 updated.isPinned = updated.isPinned || item.isPinned
                 items[existing] = updated
+                capturedItem = updated
             }
         } else {
             items.append(storedItem)
@@ -630,7 +640,7 @@ final class ClipboardLibrary: ObservableObject {
         sortItems()
         trim()
         if notifyCapture {
-            onItemCaptured?(storedItem)
+            onItemCaptured?(capturedItem)
         }
     }
 
@@ -668,23 +678,12 @@ final class ClipboardLibrary: ObservableObject {
             thumbnailCache.evict(paths: removed)
         }
         items = pinned + recent.prefix(keepCount)
+        onItemsPruned?(Set(items.map(\.id)))
     }
 
     private func invalidateSearchCache() {
         cachedSearchKey = nil
         cachedSearchMatches = []
-    }
-
-    private static func matchesFilter(_ item: PasteItem, filter: PasteFilter) -> Bool {
-        switch filter {
-        case .all: true
-        case .pinned: item.isPinned
-        case .text: item.kind == .text
-        case .links: item.kind == .link
-        case .images: item.kind == .image
-        case .files: item.kind == .file
-        case .colors: item.kind == .color
-        }
     }
 
     private static func normalizeBundleIDs(_ raw: [String]) -> [String] {
