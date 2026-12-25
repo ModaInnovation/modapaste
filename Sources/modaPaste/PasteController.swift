@@ -795,7 +795,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             lastExternal: lastExternalApp,
             ownWindowVisible: hasVisibleWindow
         )
-        return (resolved?.processIdentifier, { [weak resolved] in resolved?.activate(options: []) ?? false })
+        return (resolved?.processIdentifier, { resolved?.activate(options: []) ?? false })
     }
 
     func pasteNextFromStack() {

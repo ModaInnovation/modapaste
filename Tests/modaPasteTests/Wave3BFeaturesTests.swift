@@ -597,4 +597,30 @@ struct Wave3BFeaturesTests {
         for _ in 0..<30 where toasts.count < 2 { await Task.yield() }
         #expect(toasts.count == 2 && toasts.last?.message.contains("JSON") == true)
     }
+
+    @Test("Bridged non-ASCII NSString full-text ASCII search avoids dangling buffer pointer")
+    func bridgedNonASCIINSStringFullTextSearch() {
+        let raw = "测试" + String(repeating: "a", count: 3000) + "target_needle"
+        let utf16 = Array(raw.utf16)
+        let bridged = NSString(characters: utf16, length: utf16.count) as String
+        let item = PasteItem(kind: .text, text: bridged)
+        let hits = FuzzySearch.search(items: [item], query: "target_needle", filter: .all)
+        #expect(hits.count == 1)
+        #expect(hits.first?.item.id == item.id)
+    }
+
+    @Test("CJK full-text search past 2048 chars succeeds and CJK miss stays fast")
+    func cjkFullTextAndFastMiss() {
+        let longCJK = String(repeating: "文档记录剪贴内容示例", count: 420) + "深层关键字"
+        let targetItem = PasteItem(kind: .text, text: longCJK)
+        let hits = FuzzySearch.search(items: [targetItem], query: "深层关键字", filter: .all)
+        #expect(hits.map(\.item.id) == [targetItem.id])
+
+        let pool = (0..<500).map { PasteItem(kind: .text, text: "\($0) " + String(repeating: "剪贴板历史搜索性能优化示例", count: 240)) }
+        let start = ProcessInfo.processInfo.systemUptime
+        let miss = FuzzySearch.search(items: pool, query: "不存在的火星词组", filter: .all)
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        #expect(miss.isEmpty)
+        #expect(elapsed < 0.5)
+    }
 }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct PasteSearchMatch: Equatable, Sendable {
@@ -29,6 +30,10 @@ enum FuzzySearch {
         let asciiRawBytes: [UInt8]
         let isASCII: Bool
         let hasCJK: Bool
+        let isRawUTF8Safe: Bool
+        let rawUTF8: [UInt8]
+        let utf8Chars: [[UInt8]]
+        let utf8Bigrams: [[UInt8]]
         let subTokens: [[UInt32]]
         let bigrams: [(UInt32, UInt32)]
     }
@@ -68,28 +73,34 @@ enum FuzzySearch {
         var results: [PasteSearchMatch] = []
         for item in items where matchesFilter(item, filter: filter) {
             let title = item.listDisplayTitle
-            let titleChars = tokenize(title)
+            var titleChars: [TokenChar]?
+            var metadataCache: String?
             var secondaryTextCache: String?
             var secondaryChars: [TokenChar]?
             var score = 0, ranges: [Range<String.Index>] = [], ok = true
 
             for term in terms {
-                if let primary = matchTerm(term, in: titleChars, highlight: true) {
-                    score += primary.score
-                    ranges.append(contentsOf: primary.ranges)
-                    continue
-                }
-                let secondary = secondaryTextCache ?? secondaryPrefix(for: item)
-                secondaryTextCache = secondary
-
-                let canMatchPrefix: Bool
-                if term.isASCII && !term.asciiAlnumBytes.isEmpty {
-                    canMatchPrefix = containsASCIISubsequence(term.asciiAlnumBytes, in: secondary)
-                } else {
-                    canMatchPrefix = true
+                if canPossiblyMatch(term, in: title) {
+                    let tChars = titleChars ?? tokenize(title)
+                    titleChars = tChars
+                    if let primary = matchTerm(term, in: tChars, highlight: true) {
+                        score += primary.score
+                        ranges.append(contentsOf: primary.ranges)
+                        continue
+                    }
                 }
 
-                if canMatchPrefix {
+                let metadata = metadataCache ?? secondaryMetadata(for: item)
+                metadataCache = metadata
+                let (prefixPossible, checkedFullRawUTF8, rawUTF8Hit) = evaluateSecondaryPrefilter(
+                    term: term,
+                    metadata: metadata,
+                    text: item.text
+                )
+
+                if prefixPossible {
+                    let secondary = secondaryTextCache ?? (metadata + " " + String(item.text.prefix(maxSecondaryChars)))
+                    secondaryTextCache = secondary
                     let tokens = secondaryChars ?? tokenize(secondary)
                     secondaryChars = tokens
                     if let hit = matchTerm(term, in: tokens, highlight: false) {
@@ -97,12 +108,21 @@ enum FuzzySearch {
                         continue
                     }
                 }
-                if item.text.utf8.count > maxSecondaryChars && containsFullTextMatch(term, in: item.text) {
-                    score += 60
-                } else {
-                    ok = false
-                    break
+
+                if item.text.utf8.count > maxSecondaryChars {
+                    let fullHit: Bool
+                    if checkedFullRawUTF8 {
+                        fullHit = rawUTF8Hit
+                    } else {
+                        fullHit = containsFullTextMatch(term, in: item.text)
+                    }
+                    if fullHit {
+                        score += 60
+                        continue
+                    }
                 }
+                ok = false
+                break
             }
             if ok {
                 results.append(PasteSearchMatch(item: item, score: score, highlightRanges: mergeRanges(ranges, in: title), matchedTitle: title))
@@ -129,18 +149,108 @@ enum FuzzySearch {
         let isASCII = raw.utf8.allSatisfy { $0 < 0x80 }
         let asciiRawBytes = isASCII ? raw.utf8.map(foldASCIIByte) : []
         let asciiAlnumBytes = asciiRawBytes.filter(isASCIIAlnum)
+        let isRawUTF8Safe = raw.unicodeScalars.allSatisfy(isCaselessRawUTF8Scalar)
+        let rawUTF8 = isRawUTF8Safe ? Array(raw.utf8) : []
+        let utf8Chars: [[UInt8]] = isRawUTF8Safe ? raw.map { Array($0.utf8) } : []
+        let utf8Bigrams: [[UInt8]] = (isRawUTF8Safe && hasCJK && utf8Chars.count >= 3)
+            ? (0..<(utf8Chars.count - 1)).map { utf8Chars[$0] + utf8Chars[$0 + 1] }
+            : []
         let subTokens = splitTokens(tokens)
         let bigrams: [(UInt32, UInt32)] = (hasCJK && folded.count >= 3) ? (0..<(folded.count - 1)).map { (folded[$0], folded[$0 + 1]) } : []
-        return PreparedTerm(raw: raw, folded: folded, asciiAlnumBytes: asciiAlnumBytes, asciiRawBytes: asciiRawBytes, isASCII: isASCII, hasCJK: hasCJK, subTokens: subTokens, bigrams: bigrams)
+        return PreparedTerm(
+            raw: raw, folded: folded, asciiAlnumBytes: asciiAlnumBytes, asciiRawBytes: asciiRawBytes,
+            isASCII: isASCII, hasCJK: hasCJK, isRawUTF8Safe: isRawUTF8Safe,
+            rawUTF8: rawUTF8, utf8Chars: utf8Chars, utf8Bigrams: utf8Bigrams,
+            subTokens: subTokens, bigrams: bigrams
+        )
     }
 
-    private static func secondaryPrefix(for item: PasteItem) -> String {
+    private static func secondaryMetadata(for item: PasteItem) -> String {
         let files = item.filePaths.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: " ")
-        let head = String(item.text.prefix(maxSecondaryChars))
-        return [files, item.colorHex ?? "", item.sourceApp ?? "", item.sourceBundleID ?? "", item.kind.title, head].joined(separator: " ")
+        return [files, item.colorHex ?? "", item.sourceApp ?? "", item.sourceBundleID ?? "", item.kind.title].joined(separator: " ")
+    }
+
+    private static func canPossiblyMatch(_ term: PreparedTerm, in text: String) -> Bool {
+        if term.isASCII && !term.asciiAlnumBytes.isEmpty {
+            return containsASCIISubsequence(term.asciiAlnumBytes, in: text)
+        }
+        if term.isRawUTF8Safe {
+            return withUTF8Buffer(text) { canMatchRawUTF8(term, in: $0) }
+        }
+        return true
+    }
+
+    private static func evaluateSecondaryPrefilter(
+        term: PreparedTerm,
+        metadata: String,
+        text: String
+    ) -> (prefixPossible: Bool, checkedFullRawUTF8: Bool, rawUTF8Hit: Bool) {
+        if term.isASCII && !term.asciiAlnumBytes.isEmpty {
+            let ok = containsASCIISubsequence(term.asciiAlnumBytes, in: metadata, thenIn: text, textByteLimit: maxSecondaryChars * 4)
+            return (ok, false, false)
+        }
+        if term.isRawUTF8Safe {
+            let metaHit = withUTF8Buffer(metadata) { canMatchRawUTF8(term, in: $0) }
+            if metaHit { return (true, false, false) }
+            let (textCanMatch, textExactHit) = withUTF8Buffer(text) { hay -> (Bool, Bool) in
+                if findRawUTF8(term.rawUTF8, in: hay) != nil { return (true, true) }
+                return (canMatchRawUTF8NonContiguous(term, in: hay), false)
+            }
+            if textCanMatch { return (true, true, textExactHit) }
+            let metaHasAny = withUTF8Buffer(metadata) { mBuf in
+                term.utf8Chars.contains { findRawUTF8($0, in: mBuf) != nil }
+            }
+            return (metaHasAny, true, false)
+        }
+        return (true, false, false)
+    }
+
+    private static func withUTF8Buffer<R>(_ text: String, _ body: (UnsafeBufferPointer<UInt8>) -> R) -> R {
+        if let result = text.utf8.withContiguousStorageIfAvailable(body) { return result }
+        return Array(text.utf8).withUnsafeBufferPointer(body)
+    }
+
+    private static func findRawUTF8(_ needle: [UInt8], in hay: UnsafeBufferPointer<UInt8>, from offset: Int = 0) -> Int? {
+        guard !needle.isEmpty, offset <= hay.count, hay.count - offset >= needle.count,
+              let hayBase = hay.baseAddress else { return nil }
+        return needle.withUnsafeBufferPointer { nBuf in
+            guard let nBase = nBuf.baseAddress,
+                  let hit = memmem(hayBase + offset, hay.count - offset, nBase, nBuf.count) else { return nil }
+            return UnsafePointer(hit.assumingMemoryBound(to: UInt8.self)) - hayBase
+        }
+    }
+
+    private static func canMatchRawUTF8(_ term: PreparedTerm, in hay: UnsafeBufferPointer<UInt8>) -> Bool {
+        if findRawUTF8(term.rawUTF8, in: hay) != nil { return true }
+        return canMatchRawUTF8NonContiguous(term, in: hay)
+    }
+
+    private static func canMatchRawUTF8NonContiguous(_ term: PreparedTerm, in hay: UnsafeBufferPointer<UInt8>) -> Bool {
+        guard term.utf8Chars.count >= 2 else { return false }
+        var offset = 0, ordered = true
+        for ch in term.utf8Chars {
+            guard let pos = findRawUTF8(ch, in: hay, from: offset) else { ordered = false; break }
+            offset = pos + ch.count
+        }
+        if ordered { return true }
+        guard !term.utf8Bigrams.isEmpty else { return false }
+        let needed = (term.utf8Bigrams.count + 1) / 2
+        var hits = 0
+        for (idx, bg) in term.utf8Bigrams.enumerated() {
+            if findRawUTF8(bg, in: hay) != nil {
+                hits += 1
+                if hits >= needed { return true }
+            } else if hits + (term.utf8Bigrams.count - idx - 1) < needed {
+                return false
+            }
+        }
+        return hits >= needed
     }
 
     private static func containsFullTextMatch(_ term: PreparedTerm, in text: String) -> Bool {
+        if term.isRawUTF8Safe {
+            return withUTF8Buffer(text) { findRawUTF8(term.rawUTF8, in: $0) != nil }
+        }
         if term.isASCII && !term.asciiRawBytes.isEmpty {
             return containsASCIISubstring(term.asciiRawBytes, in: text)
         }
@@ -158,11 +268,36 @@ enum FuzzySearch {
         return false
     }
 
+    private static func containsASCIISubsequence(
+        _ needle: [UInt8],
+        in metadata: String,
+        thenIn text: String,
+        textByteLimit: Int
+    ) -> Bool {
+        var ni = 0
+        for byte in metadata.utf8 {
+            if foldASCIIByte(byte) == needle[ni] {
+                ni += 1
+                if ni == needle.count { return true }
+            }
+        }
+        var scanned = 0
+        for byte in text.utf8 {
+            if scanned >= textByteLimit { return false }
+            scanned += 1
+            if foldASCIIByte(byte) == needle[ni] {
+                ni += 1
+                if ni == needle.count { return true }
+            }
+        }
+        return false
+    }
+
     private static func containsASCIISubstring(_ needle: [UInt8], in text: String) -> Bool {
         let m = needle.count
         guard m > 0 else { return false }
         let first = needle[0]
-        func scan(_ hay: UnsafeBufferPointer<UInt8>) -> Bool {
+        return withUTF8Buffer(text) { hay in
             guard m <= hay.count else { return false }
             let limit = hay.count - m
             var i = 0
@@ -176,7 +311,6 @@ enum FuzzySearch {
             }
             return false
         }
-        return text.utf8.withContiguousStorageIfAvailable(scan) ?? scan(Array(text.utf8).withUnsafeBufferPointer { $0 })
     }
 
     private static func tokenize(_ text: String) -> [TokenChar] {
@@ -304,8 +438,24 @@ enum FuzzySearch {
     private static func isASCIIAlnum(_ b: UInt8) -> Bool { (b >= 97 && b <= 122) || (b >= 48 && b <= 57) }
 
     @inline(__always)
+    private static func isCaselessRawUTF8Scalar(_ s: Unicode.Scalar) -> Bool {
+        let v = s.value
+        if v >= 0x20 && v <= 0x7E {
+            return !(v >= 0x41 && v <= 0x5A) && !(v >= 0x61 && v <= 0x7A)
+        }
+        return (0x3400...0x4DBF).contains(v) || (0x4E00...0x9FFF).contains(v)
+            || (0xF900...0xFAFF).contains(v) || (0xAC00...0xD7AF).contains(v)
+            || (0x3000...0x303F).contains(v)
+    }
+
+    @inline(__always)
     private static func fold(_ ch: Character) -> UInt32 {
         if let ascii = ch.asciiValue { return UInt32(foldASCIIByte(ascii)) }
+        let scalars = ch.unicodeScalars
+        if let first = scalars.first, scalars.index(after: scalars.startIndex) == scalars.endIndex,
+           !first.properties.isCased {
+            return first.value
+        }
         return ch.lowercased().unicodeScalars.first?.value ?? 0
     }
 
