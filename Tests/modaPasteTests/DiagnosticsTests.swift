@@ -181,17 +181,19 @@ struct DiagnosticsTests {
         controller.performAutoPasteCommand(kind: .text)
 
         let errors = diagnostics.recentErrors()
-        #expect(errors.count == 2)
+        #expect(errors.count == 4)
 
-        #expect(errors[0].category == "hotkey")
-        #expect(errors[0].event == "registration_failed")
-        #expect(errors[0].fields["action"] == "togglePanel")
-        #expect(errors[0].fields["reason"] == "reserved_by_system")
+        let hotKeyErrors = errors.filter { $0.category == "hotkey" && $0.event == "registration_failed" }
+        #expect(hotKeyErrors.count == PasteHotKeyAction.allCases.count)
+        let actions = Set(hotKeyErrors.compactMap { $0.fields["action"] })
+        #expect(actions == Set(PasteHotKeyAction.allCases.map(\.rawValue)))
+        #expect(hotKeyErrors.allSatisfy { $0.fields["reason"] == "reserved_by_system" })
 
-        #expect(errors[1].category == "paste")
-        #expect(errors[1].event == "auto_paste_failed")
-        #expect(errors[1].fields["kind"] == "text")
-        #expect(errors[1].fields["reason"] == "event_source_unavailable")
+        let pasteError = try #require(errors.last)
+        #expect(pasteError.category == "paste")
+        #expect(pasteError.event == "auto_paste_failed")
+        #expect(pasteError.fields["kind"] == "text")
+        #expect(pasteError.fields["reason"] == "event_source_unavailable")
 
         #expect(PasteDiagnostics.feedbackConfig.appName == "modaPaste")
         #expect(PasteDiagnostics.feedbackConfig.issueURL.absoluteString == "https://github.com/ModaInnovation/modapaste/issues/new")

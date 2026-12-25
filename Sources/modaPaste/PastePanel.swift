@@ -70,12 +70,13 @@ final class PointerMovementTracker {
 struct PastePanelView: View {
     @ObservedObject var controller: PasteController
     @ObservedObject var library: ClipboardLibrary
+    @ObservedObject var pasteStack: PasteStack
     @ObservedObject var hotKeys: HotKeyCenter<PasteHotKeyAction>
     @FocusState private var searching: Bool
     @ViewState private var pointerTracker = PointerMovementTracker()
 
-    private var matches: [PasteItem] {
-        library.filtered(query: controller.query, filter: controller.filter)
+    private var searchMatches: [PasteSearchMatch] {
+        library.searchMatches(query: controller.query, filter: controller.filter)
     }
 
     private func resolvedSelectedItem(in results: [PasteItem]) -> PasteItem? {
@@ -83,49 +84,65 @@ struct PastePanelView: View {
     }
 
     var body: some View {
-        let results = matches
+        let matchEntries = searchMatches
+        let results = matchEntries.map(\.item)
         let selectedItem = resolvedSelectedItem(in: results)
         let selectedID = selectedItem?.id
+        let quickLookItem = controller.quickLookItemID.flatMap { id in
+            results.first(where: { $0.id == id }) ?? library.items.first(where: { $0.id == id })
+        }
 
-        VStack(spacing: 0) {
-            searchBar
-            dividerLine
-
-            if library.isPaused {
-                pausedBanner
+        ZStack {
+            VStack(spacing: 0) {
+                searchBar
                 dividerLine
-            }
 
-            HStack(spacing: 0) {
-                listPane(results: results, selectedID: selectedID)
-                    .frame(width: controller.showPreview ? PastePanel.listWidth : nil)
-                    .frame(maxWidth: controller.showPreview ? PastePanel.listWidth : .infinity, maxHeight: .infinity)
-
-                if controller.showPreview {
-                    verticalDividerLine
-                    PreviewPane(
-                        item: selectedItem,
-                        controller: controller,
-                        library: library
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if library.isPaused {
+                    pausedBanner
+                    dividerLine
                 }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if !controller.pasteAccess && !controller.permissionBannerDismissed {
+                if pasteStack.isActive || !pasteStack.isEmpty {
+                    pasteStackBar
+                    dividerLine
+                }
+
+                HStack(spacing: 0) {
+                    listPane(matches: matchEntries, selectedID: selectedID)
+                        .frame(width: controller.showPreview ? PastePanel.listWidth : nil)
+                        .frame(maxWidth: controller.showPreview ? PastePanel.listWidth : .infinity, maxHeight: .infinity)
+
+                    if controller.showPreview {
+                        verticalDividerLine
+                        PreviewPane(
+                            item: selectedItem,
+                            controller: controller,
+                            library: library
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if !controller.pasteAccess && !controller.permissionBannerDismissed {
+                    dividerLine
+                    permissionStrip
+                }
+
                 dividerLine
-                permissionStrip
+                footer(count: results.count)
             }
 
-            dividerLine
-            footer(count: results.count)
+            if let quickLookItem {
+                QuickLookOverlayView(item: quickLookItem, controller: controller, library: library)
+            }
         }
         .background(ModaTheme.canvas.opacity(0.28))
         .foregroundStyle(ModaTheme.textPrimary)
         .tint(ModaTheme.accentFill)
         .onAppear {
-            searching = true
+            controller.syncQuickLookState()
+            searching = (quickLookItem == nil)
             pointerTracker.start()
             controller.syncSelection(in: results)
         }
@@ -133,26 +150,36 @@ struct PastePanelView: View {
             pointerTracker.stop()
         }
         .onChange(of: controller.searchFocusRequestTick) {
-            searching = true
+            if quickLookItem == nil {
+                searching = true
+            }
+        }
+        .onChange(of: controller.quickLookItemID) {
+            searching = (controller.quickLookItemID == nil)
+        }
+        .onChange(of: library.items.map(\.id)) {
+            controller.syncQuickLookState()
+            searching = !controller.isQuickLookPresented
         }
         .onChange(of: controller.query) {
             pointerTracker.suppressHover()
-            controller.selectedID = matches.first?.id
-            searching = true
+            controller.selectedID = searchMatches.first?.item.id
+            searching = (quickLookItem == nil)
         }
         .onChange(of: controller.filter) {
             pointerTracker.suppressHover()
-            controller.selectedID = matches.first?.id
-            searching = true
+            controller.selectedID = searchMatches.first?.item.id
+            searching = (quickLookItem == nil)
         }
         .onChange(of: results.map(\.id)) {
             controller.syncSelection(in: results)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             guard note.object is PastePanel else { return }
+            controller.syncQuickLookState()
             pointerTracker.start()
-            searching = true
-            controller.syncSelection(in: matches)
+            searching = !controller.isQuickLookPresented
+            controller.syncSelection(in: searchMatches.map(\.item))
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
             guard note.object is PastePanel else { return }
@@ -303,21 +330,54 @@ struct PastePanelView: View {
         .accessibilityLabel(message)
     }
 
+    // MARK: - Paste Stack Bar (30pt, shown when active or non-empty)
+
+    private var pasteStackBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "square.stack.3d.up.fill").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(ModaTheme.accentText)
+            Text(tr("粘贴栈", "Paste Stack")).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(ModaTheme.textPrimary)
+            Text(verbatim: "\(pasteStack.count)").font(.system(size: 10.5, weight: .semibold)).monospacedDigit().foregroundStyle(ModaTheme.accentText)
+                .padding(.horizontal, 5).frame(height: 16).background(ModaTheme.selectedFill, in: Capsule())
+            Button { pasteStack.order = pasteStack.order.toggled() } label: {
+                Text(verbatim: pasteStack.order.shortLabel).font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(ModaTheme.textSecondary).padding(.horizontal, 5).frame(height: 17)
+                    .background(ModaTheme.surfaceWell, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(ModaTheme.separator, lineWidth: 0.5))
+            }
+            .buttonStyle(.plain).help(tr("切换 FIFO / LIFO 顺序", "Toggle FIFO / LIFO order"))
+            Text(pasteStack.nextItem.map(\.listDisplayTitle) ?? tr("复制内容将自动加入", "Copies queue automatically"))
+                .font(.system(size: 11)).foregroundStyle(ModaTheme.textTertiary).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 4)
+            if !pasteStack.isEmpty {
+                Button(tr("粘贴", "Paste")) { controller.pasteNextFromStack() }
+                    .buttonStyle(.plain).font(.system(size: 11, weight: .semibold)).foregroundStyle(ModaTheme.accentText)
+                IconAction(title: tr("跳过下一项", "Skip next"), symbol: "forward.end") { _ = pasteStack.skipNext() }
+                IconAction(title: tr("清空粘贴栈", "Clear stack"), symbol: "trash") { pasteStack.clear() }
+            }
+            IconAction(title: tr("关闭并清空粘贴栈", "Cancel Paste Stack"), symbol: "xmark") { pasteStack.cancel() }
+        }
+        .padding(.horizontal, 12).frame(height: 30).background(ModaTheme.selectedFill.opacity(0.45))
+    }
+
     // MARK: - Left List Pane
 
-    private func listPane(results: [PasteItem], selectedID: UUID?) -> some View {
-        Group {
-            if results.isEmpty {
+    private func listPane(matches: [PasteSearchMatch], selectedID: UUID?) -> some View {
+        let results = matches.map(\.item)
+        return Group {
+            if matches.isEmpty {
                 listEmptyState
             } else {
                 ScrollViewReader { scroll in
                     ScrollView {
                         LazyVStack(spacing: 1) {
-                            ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
+                            ForEach(Array(matches.enumerated()), id: \.element.item.id) { index, match in
+                                let item = match.item
                                 PasteRow(
                                     item: item,
                                     index: index,
                                     selected: item.id == selectedID,
+                                    highlightRanges: match.highlightRanges,
+                                    matchedTitle: match.matchedTitle,
                                     controller: controller,
                                     library: library,
                                     onSelectFromPointer: {
@@ -467,6 +527,7 @@ struct PastePanelView: View {
                 HStack(spacing: 10) {
                     shortcutHint("↩", tr("粘贴", "Paste"))
                     shortcutHint("⇧↩", tr("纯文本", "Plain"))
+                    shortcutHint("⌘Y", tr("预览", "Quick Look"))
                     shortcutHint("⌘C", tr("复制", "Copy"))
                     shortcutHint("⌘P", tr("置顶", "Pin"))
                 }
@@ -512,6 +573,8 @@ private struct PasteRow: View {
     let item: PasteItem
     let index: Int
     let selected: Bool
+    let highlightRanges: [Range<String.Index>]
+    let matchedTitle: String
     let controller: PasteController
     let library: ClipboardLibrary
     let onSelectFromPointer: () -> Void
@@ -527,17 +590,25 @@ private struct PasteRow: View {
     }
 
     private var rowTitle: String {
-        switch item.kind {
-        case .image:
-            if let dimensions = item.dimensionsLabel {
-                return "\(item.title) · \(dimensions)"
+        item.listDisplayTitle
+    }
+
+    private var hasValidHighlights: Bool {
+        !highlightRanges.isEmpty && matchedTitle == rowTitle
+    }
+
+    private var highlightedTitle: AttributedString {
+        let title = rowTitle
+        var attr = AttributedString(title)
+        guard matchedTitle == title else { return attr }
+        for range in highlightRanges where range.lowerBound >= title.startIndex && range.upperBound <= title.endIndex {
+            if let attrRange = Range(range, in: attr) {
+                attr[attrRange].foregroundColor = ModaTheme.accentText
+                attr[attrRange].backgroundColor = ModaTheme.accentFill.opacity(0.16)
+                attr[attrRange].font = .system(size: 13, weight: .semibold)
             }
-            return item.title
-        case .color:
-            return item.colorHex ?? item.preview
-        case .file, .link, .text:
-            return item.preview
         }
+        return attr
     }
 
     private var shortRelativeTime: String {
@@ -561,7 +632,7 @@ private struct PasteRow: View {
             leadingVisual
                 .frame(width: 28)
 
-            Text(verbatim: rowTitle)
+            Text(hasValidHighlights ? highlightedTitle : AttributedString(rowTitle))
                 .font(.system(size: 13, weight: selected ? .medium : .regular))
                 .foregroundStyle(ModaTheme.textPrimary)
                 .lineLimit(1)
@@ -756,6 +827,25 @@ private struct PasteRow: View {
             controller.copyOnly(item)
         } label: {
             Label(tr("仅复制 (⌘C)", "Copy Only (⌘C)"), systemImage: "doc.on.doc")
+        }
+
+        Button {
+            controller.toggleQuickLook(for: item)
+        } label: {
+            Label(tr("快速预览 (⌘Y)", "Quick Look (⌘Y)"), systemImage: "eye")
+        }
+
+        let stackShortcut = controller.hotKeys.bindings[.togglePasteStack].map { " (\($0.display))" } ?? ""
+        Button {
+            controller.enqueueToPasteStack(item)
+        } label: {
+            Label(tr("加入粘贴栈\(stackShortcut)", "Add to Paste Stack\(stackShortcut)"), systemImage: "square.stack.3d.up")
+        }
+
+        if item.kind == .text || item.kind == .link || item.kind == .color {
+            Menu { transformMenuItems(for: item, controller: controller) } label: {
+                Label(tr("转换并粘贴", "Transform & Paste"), systemImage: "wand.and.stars")
+            }
         }
 
         Button(action: onTogglePin) {
@@ -1205,6 +1295,15 @@ private struct PreviewPane: View {
                 .foregroundStyle(ModaTheme.textTertiary)
                 .monospacedDigit()
                 .lineLimit(1)
+
+            if item.kind == .text || item.kind == .link || item.kind == .color {
+                Menu { transformMenuItems(for: item, controller: controller) } label: {
+                    Image(systemName: "wand.and.stars").font(.system(size: 11, weight: .medium)).foregroundStyle(ModaTheme.textSecondary).frame(width: 20, height: 20)
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help(tr("转换并粘贴", "Transform & Paste"))
+            }
+
+            IconAction(title: tr("快速预览 (⌘Y)", "Quick Look (⌘Y)"), symbol: "eye") { controller.toggleQuickLook(for: item) }
         }
         .padding(.horizontal, 12)
         .frame(height: 30)
@@ -1225,6 +1324,15 @@ private struct PreviewPane: View {
             return tr("\(count) 个文件", count == 1 ? "1 file" : "\(count) files")
         case .color:
             return item.colorHex ?? tr("颜色", "Color")
+        }
+    }
+}
+
+@MainActor @ViewBuilder
+private func transformMenuItems(for item: PasteItem, controller: PasteController) -> some View {
+    ForEach(ClipboardTransformKind.allCases) { kind in
+        Button { controller.pasteTransformed(item, transform: kind) } label: {
+            Label("\(kind.title) (\(kind.shortcutDisplay))", systemImage: kind.symbol)
         }
     }
 }

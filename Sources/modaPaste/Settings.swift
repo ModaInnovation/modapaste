@@ -90,7 +90,7 @@ private struct ClipboardPreferences: View {
     @ViewState private var showProtectedApps = false
 
     var body: some View {
-        ModaSettingsSection(tr("快捷键", "Shortcut")) {
+        ModaSettingsSection(tr("快捷键", "Shortcuts")) {
             ModaHotKeyRow(
                 action: .togglePanel,
                 symbol: "keyboard",
@@ -100,13 +100,33 @@ private struct ClipboardPreferences: View {
                 allowClear: true,
                 showsInlineError: true
             )
-            if hotKeys.bindings[.togglePanel] != PasteHotKeyAction.defaultTogglePanelCombo {
+            ModaSettingsDivider()
+            ModaHotKeyRow(
+                action: .togglePasteStack,
+                symbol: "square.stack.3d.up",
+                detail: tr("开启粘贴栈自动入队；面板打开时将选中项加入队列。",
+                           "Toggle Paste Stack queuing; adds selected item when panel is open."),
+                center: hotKeys,
+                allowClear: true,
+                showsInlineError: true
+            )
+            ModaSettingsDivider()
+            ModaHotKeyRow(
+                action: .pasteNextFromStack,
+                symbol: "arrow.down.doc",
+                detail: tr("按 FIFO / LIFO 顺序粘贴粘贴栈中的下一项。",
+                           "Paste the next queued item in FIFO or LIFO order."),
+                center: hotKeys,
+                allowClear: true,
+                showsInlineError: true
+            )
+            if PasteHotKeyAction.allCases.contains(where: { hotKeys.bindings[$0] != $0.defaultCombo }) {
                 ModaSettingsDivider()
                 ModaSettingRow(
-                    tr("恢复默认快捷键", "Reset default shortcut"),
+                    tr("恢复默认快捷键", "Reset default shortcuts"),
                     "arrow.counterclockwise",
-                    detail: tr("恢复为 \(PasteHotKeyAction.defaultTogglePanelCombo.display)。",
-                               "Restore to \(PasteHotKeyAction.defaultTogglePanelCombo.display).")
+                    detail: tr("恢复为 \(PasteHotKeyAction.defaultTogglePanelCombo.display)、\(PasteHotKeyAction.defaultTogglePasteStackCombo.display) 与 \(PasteHotKeyAction.defaultPasteNextFromStackCombo.display)。",
+                               "Restore \(PasteHotKeyAction.defaultTogglePanelCombo.display), \(PasteHotKeyAction.defaultTogglePasteStackCombo.display), and \(PasteHotKeyAction.defaultPasteNextFromStackCombo.display).")
                 ) {
                     Button(tr("恢复默认", "Reset")) {
                         _ = hotKeys.reset()
