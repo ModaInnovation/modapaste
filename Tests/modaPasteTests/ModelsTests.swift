@@ -62,5 +62,13 @@ struct ModelsTests {
         #expect(PostEventAccess.guidance(appName: "modaPaste", pane: .protection).contains("System & App Protection Override"))
 
         #expect(ModaTheme.registerBrandFont())
+
+        ModaLocale.shared.preference = .chinese
+        #expect(PrivacyPolicy.defaultProtectedApps.first { $0.bundleID == "com.apple.Passwords" }?.displayName == "密码")
+        #expect(PrivacyPolicy.defaultProtectedApps.first { $0.bundleID == "com.apple.keychainaccess" }?.displayName == "钥匙串访问")
+
+        ModaLocale.shared.preference = .english
+        #expect(PrivacyPolicy.defaultProtectedApps.first { $0.bundleID == "com.apple.Passwords" }?.displayName == "Passwords")
+        #expect(PrivacyPolicy.defaultProtectedApps.first { $0.bundleID == "com.apple.keychainaccess" }?.displayName == "Keychain Access")
     }
 }

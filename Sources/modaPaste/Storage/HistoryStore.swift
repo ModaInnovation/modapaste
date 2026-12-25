@@ -9,6 +9,9 @@ final class HistoryStore: @unchecked Sendable {
     static let databaseFileName = "history.sqlite"
     static let blobsDirectoryName = "blobs"
     static let thumbsDirectoryName = "thumbs"
+    static let sessionDirectoryPrefix = "modaPaste-session-"
+
+    private static let activeSessionDirectories = OSAllocatedUnfairLock<Set<String>>(initialState: [])
 
     let baseDirectoryURL: URL
     let blobsDirectoryURL: URL
@@ -41,11 +44,33 @@ final class HistoryStore: @unchecked Sendable {
 
     static func makeSessionStore() -> HistoryStore {
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("modaPaste-session-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("\(sessionDirectoryPrefix)\(UUID().uuidString)", isDirectory: true)
         if let store = try? HistoryStore(directoryURL: url, inMemory: true, isEphemeralDirectory: true) {
             return store
         }
         return HistoryStore(unopenedFallbackDirectory: url)
+    }
+
+    @discardableResult
+    static func sweepStaleSessionDirectories(
+        in directory: URL = FileManager.default.temporaryDirectory,
+        excluding excludedURLs: Set<URL> = []
+    ) -> Int {
+        guard let entries = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return 0 }
+        let excludedKeys = Set(excludedURLs.map(normalizedDirectoryKey))
+        let activeKeys = activeSessionDirectories.withLock { $0 }
+        var removedCount = 0
+        for entry in entries where entry.lastPathComponent.hasPrefix(sessionDirectoryPrefix) {
+            let key = normalizedDirectoryKey(entry)
+            if !excludedKeys.contains(key), !activeKeys.contains(key), (try? FileManager.default.removeItem(at: entry)) != nil {
+                removedCount += 1
+            }
+        }
+        return removedCount
+    }
+
+    private static func normalizedDirectoryKey(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     private init(unopenedFallbackDirectory: URL) {
@@ -56,6 +81,8 @@ final class HistoryStore: @unchecked Sendable {
         self.isInMemory = true
         self.isEphemeralDirectory = true
         self.db = nil
+        let key = Self.normalizedDirectoryKey(self.baseDirectoryURL)
+        Self.activeSessionDirectories.withLock { _ = $0.insert(key) }
     }
 
     init(directoryURL: URL, inMemory: Bool = false, isEphemeralDirectory: Bool = false) throws {
@@ -89,12 +116,18 @@ final class HistoryStore: @unchecked Sendable {
         }
 
         try configureAndMigrateSchema()
+        if isEphemeralDirectory {
+            let key = Self.normalizedDirectoryKey(self.baseDirectoryURL)
+            Self.activeSessionDirectories.withLock { _ = $0.insert(key) }
+        }
     }
 
     deinit {
         close()
         if isEphemeralDirectory {
             try? FileManager.default.removeItem(at: baseDirectoryURL)
+            let key = Self.normalizedDirectoryKey(baseDirectoryURL)
+            Self.activeSessionDirectories.withLock { _ = $0.remove(key) }
         }
     }
 
@@ -112,6 +145,8 @@ final class HistoryStore: @unchecked Sendable {
         lock.withLock {
             try? FileManager.default.removeItem(at: baseDirectoryURL)
         }
+        let key = Self.normalizedDirectoryKey(baseDirectoryURL)
+        Self.activeSessionDirectories.withLock { _ = $0.remove(key) }
     }
 
     static func ensurePrivateDirectory(_ url: URL) throws {
@@ -428,6 +463,7 @@ final class HistoryStore: @unchecked Sendable {
             let referenced = allReferencedBlobPathsLocked(db: db)
             let toDelete = candidates.filter { !referenced.contains($0) }
             deleteBlobFilesLocked(relativePaths: toDelete)
+            _ = checkpointWALTruncateLocked(db: db)
             return toDelete
         }
     }
@@ -448,8 +484,24 @@ final class HistoryStore: @unchecked Sendable {
             let toDelete = candidates.filter { !referenced.contains($0) }
             deleteBlobFilesLocked(relativePaths: toDelete)
             _ = cleanupOrphanedBlobsLocked(db: db)
+            _ = checkpointWALTruncateLocked(db: db)
             return toDelete
         }
+    }
+
+    func isSecureDeleteEnabled() -> Bool {
+        lock.withLock {
+            guard let db else { return false }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "PRAGMA secure_delete;", -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
+            defer { sqlite3_finalize(stmt) }
+            return sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) != 0
+        }
+    }
+
+    @discardableResult
+    func checkpointWALTruncate() -> Bool {
+        lock.withLock { db.map(checkpointWALTruncateLocked) ?? false }
     }
 
     @discardableResult
@@ -564,12 +616,19 @@ final class HistoryStore: @unchecked Sendable {
         return removedCount
     }
 
+    private func checkpointWALTruncateLocked(db: OpaquePointer) -> Bool {
+        guard !isInMemory else { return true }
+        var logFrames: Int32 = 0, checkpointedFrames: Int32 = 0
+        return sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &checkpointedFrames) == SQLITE_OK
+    }
+
     private func configureAndMigrateSchema() throws {
         try lock.withLock {
             guard let db else { return }
             let setupSQL = """
             PRAGMA busy_timeout = 3000;
             PRAGMA foreign_keys = ON;
+            PRAGMA secure_delete = ON;
             \(isInMemory ? "" : "PRAGMA journal_mode = WAL;\nPRAGMA synchronous = NORMAL;")
             CREATE TABLE IF NOT EXISTS items (
                 id TEXT PRIMARY KEY NOT NULL,

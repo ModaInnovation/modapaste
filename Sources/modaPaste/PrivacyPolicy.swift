@@ -1,11 +1,23 @@
 import AppKit
 import Foundation
+import ModaAppCore
 
 struct ProtectedAppInfo: Identifiable, Hashable, Sendable {
     let bundleID: String
-    let displayName: String
+    let displayNameEN: String
+    let displayNameZH: String
+
+    var displayName: String {
+        tr(displayNameZH, displayNameEN)
+    }
 
     var id: String { bundleID }
+
+    init(bundleID: String, displayName: String, chineseDisplayName: String? = nil) {
+        self.bundleID = bundleID
+        self.displayNameEN = displayName
+        self.displayNameZH = chineseDisplayName ?? displayName
+    }
 }
 
 enum PrivacyPolicy {
@@ -24,18 +36,67 @@ enum PrivacyPolicy {
     static let blockedPasteboardTypeSet: Set<String> = Set(blockedPasteboardTypes)
 
     static let defaultProtectedApps: [ProtectedAppInfo] = [
-        ProtectedAppInfo(bundleID: "com.apple.Passwords", displayName: "Passwords"),
-        ProtectedAppInfo(bundleID: "com.apple.keychainaccess", displayName: "Keychain Access"),
+        ProtectedAppInfo(bundleID: "com.apple.Passwords", displayName: "Passwords", chineseDisplayName: "密码"),
+        ProtectedAppInfo(bundleID: "com.apple.keychainaccess", displayName: "Keychain Access", chineseDisplayName: "钥匙串访问"),
         ProtectedAppInfo(bundleID: "com.1password.1password", displayName: "1Password"),
+        ProtectedAppInfo(bundleID: "com.1password.1password-nightly", displayName: "1Password Nightly"),
         ProtectedAppInfo(bundleID: "com.agilebits.onepassword7", displayName: "1Password 7"),
         ProtectedAppInfo(bundleID: "com.bitwarden.desktop", displayName: "Bitwarden"),
         ProtectedAppInfo(bundleID: "org.keepassxc.keepassxc", displayName: "KeePassXC"),
+        ProtectedAppInfo(bundleID: "com.markmcguill.strongbox", displayName: "Strongbox"),
+        ProtectedAppInfo(bundleID: "me.proton.pass.electron", displayName: "Proton Pass"),
+        ProtectedAppInfo(bundleID: "com.nordsec.nordpass", displayName: "NordPass"),
+        ProtectedAppInfo(bundleID: "com.yubico.yubioath", displayName: "Yubico Authenticator"),
         ProtectedAppInfo(bundleID: "com.lastpass.LastPass", displayName: "LastPass"),
         ProtectedAppInfo(bundleID: "com.dashlane.Dashlane", displayName: "Dashlane"),
         ProtectedAppInfo(bundleID: "in.sinew.Enpass-Desktop", displayName: "Enpass"),
     ]
 
+    private static let additionalProtectedBundleIDs: Set<String> = [
+        "com.markmcguill.strongbox.pro",
+        "me.proton.pass.catalyst",
+        "com.yubico.authenticator",
+        "com.1password.1password-beta",
+    ]
+
     static let defaultBlockedBundleIDs: Set<String> = Set(defaultProtectedApps.map(\.bundleID))
+        .union(additionalProtectedBundleIDs)
+
+    private static let secretMarkerSubstrings = [
+        "PRIVATE KEY", "sk-", "ghp_", "github_pat_", "AKIA", "AIza", "hf_", "npm_", "xox", "eyJ",
+    ]
+
+    private static let secretPatterns: [NSRegularExpression] = [
+        #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"#,
+        #"(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|svcacct|live|test|or-v1)-[A-Za-z0-9_-]{16,}|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{20,}|[A-Za-z0-9_]{20,})(?![A-Za-z0-9_-])"#,
+        #"(?<![A-Za-z0-9_])ghp_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#,
+        #"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"#,
+        #"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"#,
+        #"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}(?![A-Za-z0-9_-])"#,
+        #"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#,
+        #"(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#,
+        #"(?<![A-Za-z0-9_-])xox[bpa]-[A-Za-z0-9-]{16,}(?![A-Za-z0-9_-])"#,
+        #"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.ey[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"#,
+    ].map { try! NSRegularExpression(pattern: $0) }
+
+    static func containsHighConfidenceSecret(_ text: String) -> Bool {
+        guard !text.isEmpty,
+              secretMarkerSubstrings.contains(where: { text.contains($0) }) else {
+            return false
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return secretPatterns.contains { $0.firstMatch(in: text, range: range) != nil }
+    }
+
+    static func allPasteboardTypes(in pasteboard: NSPasteboard) -> Set<String> {
+        var types = Set((pasteboard.types ?? []).map(\.rawValue))
+        if let items = pasteboard.pasteboardItems {
+            for item in items {
+                types.formUnion(item.types.map(\.rawValue))
+            }
+        }
+        return types
+    }
 
     static func resolveSourceBundleID(
         pasteboard: NSPasteboard,
@@ -83,14 +144,8 @@ enum PrivacyPolicy {
         filterSensitiveContent: Bool,
         customIgnoredBundleIDs: Set<String>
     ) -> Bool {
-        var types = Set((pasteboard.types ?? []).map(\.rawValue))
-        if let items = pasteboard.pasteboardItems {
-            for item in items {
-                types.formUnion(item.types.map(\.rawValue))
-            }
-        }
-        return shouldBlock(
-            pasteboardTypes: types,
+        shouldBlock(
+            pasteboardTypes: allPasteboardTypes(in: pasteboard),
             sourceBundleID: sourceBundleID,
             filterSensitiveContent: filterSensitiveContent,
             customIgnoredBundleIDs: customIgnoredBundleIDs
@@ -98,7 +153,7 @@ enum PrivacyPolicy {
     }
 
     static func displayName(forBundleID bundleID: String) -> String {
-        if let known = defaultProtectedApps.first(where: { $0.bundleID == bundleID }) {
+        if let known = defaultProtectedApps.first(where: { $0.bundleID.caseInsensitiveCompare(bundleID) == .orderedSame }) {
             return known.displayName
         }
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),

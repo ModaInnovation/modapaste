@@ -210,6 +210,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     private var onboardingWindow: NSWindow?
     private var targetApp: NSRunningApplication?
     private var lastExternalApp: NSRunningApplication?
+    private var lastExternalAppAttribution: AppAttribution?
     private var pendingAutoPasteTask: Task<Void, Never>?
     private var lastInvocationSource: PanelInvocationSource = .hotkey
 
@@ -327,6 +328,10 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         center.addObserver(self, selector: #selector(updateWindowTitle),
                            name: ModaLocale.changedNotification, object: nil)
 
+        if let frontmost = NSWorkspace.shared.frontmostApplication, frontmost != .current {
+            lastExternalApp = frontmost
+            lastExternalAppAttribution = AppAttribution(frontmost)
+        }
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(applicationDidActivate(_:)),
             name: NSWorkspace.didActivateApplicationNotification, object: nil
@@ -336,9 +341,27 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     @objc private func applicationDidActivate(_ notification: Notification) {
-        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              app != .current else { return }
-        lastExternalApp = app
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        handleExternalAppSwitch(
+            to: AppAttribution(app),
+            runningApp: app,
+            isCurrentApp: app == .current
+        )
+    }
+
+    func handleExternalAppSwitch(
+        to incoming: AppAttribution?,
+        runningApp: NSRunningApplication? = nil,
+        isCurrentApp: Bool = false
+    ) {
+        if let outgoing = lastExternalAppAttribution {
+            library.pollOnce(attributedApp: outgoing)
+        }
+        guard !isCurrentApp, let incoming else { return }
+        lastExternalAppAttribution = incoming
+        if let runningApp {
+            lastExternalApp = runningApp
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

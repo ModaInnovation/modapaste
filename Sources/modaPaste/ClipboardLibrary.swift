@@ -65,6 +65,11 @@ final class ClipboardLibrary: ObservableObject {
             defaults.set(filterSensitiveContent, forKey: Keys.filterSensitiveContent)
         }
     }
+    @Published var ignoreSecrets: Bool {
+        didSet {
+            defaults.set(ignoreSecrets, forKey: Keys.ignoreSecrets)
+        }
+    }
     @Published var ignoredBundleIDs: [String] {
         didSet {
             let normalized = Self.normalizeBundleIDs(ignoredBundleIDs)
@@ -83,8 +88,18 @@ final class ClipboardLibrary: ObservableObject {
         static let persistsHistory = "modaPaste.persistsHistory"
         static let capacity = "modaPaste.capacity"
         static let filterSensitiveContent = "modaPaste.filterSensitiveContent"
+        static let ignoreSecrets = "modaPaste.ignoreSecrets"
         static let ignoredBundleIDs = "modaPaste.ignoredBundleIDs"
     }
+
+    private enum SystemSuspensionReason: Hashable, Sendable {
+        case systemSleep
+        case screenSleep
+        case screenLocked
+    }
+
+    private static let screenIsLockedNotification = Notification.Name("com.apple.screenIsLocked")
+    private static let screenIsUnlockedNotification = Notification.Name("com.apple.screenIsUnlocked")
 
     private struct SearchCacheKey: Equatable {
         let query: String
@@ -107,14 +122,26 @@ final class ClipboardLibrary: ObservableObject {
         lastChangeCount
     }
 
+    var isPollerActive: Bool {
+        poller != nil
+    }
+
     private let defaults: UserDefaults
     private let pasteboard: NSPasteboard
+    private let workspaceNotificationCenter: NotificationCenter
+    private let distributedNotificationCenter: NotificationCenter
     private let now: () -> Date
     private var poller: Timer?
     private var pauseTimer: Timer?
+    private var systemObservers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var inFlightIngestTasks: [UUID: Task<Void, Never>] = [:]
+    private var suspensionReasons: Set<SystemSuspensionReason> = []
+    private var isMonitoring = false
+    private var didRunStartupMaintenance = false
     private var isUpdatingPauseState = false
     private var lastChangeCount: Int
     private var libraryVersion: Int = 0
+    private(set) var mutationGeneration: UInt64 = 0
     private var cachedSearchKey: SearchCacheKey?
     private var cachedSearchResults: [PasteItem] = []
 
@@ -123,6 +150,8 @@ final class ClipboardLibrary: ObservableObject {
         store: HistoryStore? = nil,
         sessionStore: HistoryStore? = nil,
         pasteboard: NSPasteboard = .general,
+        workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        distributedNotificationCenter: NotificationCenter = DistributedNotificationCenter.default(),
         now: @escaping () -> Date = Date.init
     ) {
         self.defaults = defaults
@@ -132,6 +161,8 @@ final class ClipboardLibrary: ObservableObject {
         self.thumbnailCache = ThumbnailCache()
         self.appIconCache = AppIconCache()
         self.pasteboard = pasteboard
+        self.workspaceNotificationCenter = workspaceNotificationCenter
+        self.distributedNotificationCenter = distributedNotificationCenter
         self.now = now
         self.lastChangeCount = pasteboard.changeCount
 
@@ -154,6 +185,7 @@ final class ClipboardLibrary: ObservableObject {
         persistsHistory = defaults.object(forKey: Keys.persistsHistory) as? Bool ?? true
         capacity = min(max(defaults.object(forKey: Keys.capacity) as? Int ?? 200, 20), 500)
         filterSensitiveContent = defaults.object(forKey: Keys.filterSensitiveContent) as? Bool ?? true
+        ignoreSecrets = defaults.object(forKey: Keys.ignoreSecrets) as? Bool ?? true
         ignoredBundleIDs = Self.normalizeBundleIDs(defaults.stringArray(forKey: Keys.ignoredBundleIDs) ?? [])
 
         if let deadline = pausedUntil {
@@ -167,25 +199,105 @@ final class ClipboardLibrary: ObservableObject {
         }
     }
 
+    deinit {
+        for (center, observer) in systemObservers { center.removeObserver(observer) }
+    }
+
     var pollerTolerance: TimeInterval? {
         poller?.tolerance
     }
 
     func start() {
-        guard poller == nil else { return }
+        guard !isMonitoring else { return }
+        isMonitoring = true
         lastChangeCount = pasteboard.changeCount
+        registerSystemStateObservers()
+        if suspensionReasons.isEmpty {
+            startPollerTimer()
+        }
+        runStartupMaintenanceIfNeeded()
+    }
+
+    func stop() {
+        isMonitoring = false
+        invalidatePollerTimer()
+        cancelPauseTimer()
+        removeSystemStateObservers()
+        for task in inFlightIngestTasks.values {
+            task.cancel()
+        }
+        inFlightIngestTasks.removeAll()
+    }
+
+    func waitForPendingIngests() async {
+        while let tasks = inFlightIngestTasks.isEmpty ? nil : Array(inFlightIngestTasks.values) {
+            for task in tasks { await task.value }
+        }
+    }
+
+    private func startPollerTimer() {
+        guard poller == nil else { return }
         let timer = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.pollOnce() }
+            MainActor.assumeIsolated { self?.pollOnce() }
         }
         timer.tolerance = 0.15
         RunLoop.main.add(timer, forMode: .common)
         poller = timer
     }
 
-    func stop() {
+    private func invalidatePollerTimer() {
         poller?.invalidate()
         poller = nil
-        cancelPauseTimer()
+    }
+
+    private func runStartupMaintenanceIfNeeded() {
+        guard !didRunStartupMaintenance else { return }
+        didRunStartupMaintenance = true
+        let (persistentStore, activeSessionURL) = (store, sessionStore.baseDirectoryURL)
+        Task.detached(priority: .utility) {
+            _ = persistentStore.cleanupOrphanedBlobs()
+            _ = HistoryStore.sweepStaleSessionDirectories(excluding: [activeSessionURL])
+        }
+    }
+
+    private func observe(_ center: NotificationCenter, _ name: Notification.Name, _ action: @escaping @MainActor () -> Void) {
+        let token = center.addObserver(forName: name, object: nil, queue: nil) { _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated(action)
+            } else {
+                DispatchQueue.main.async { MainActor.assumeIsolated(action) }
+            }
+        }
+        systemObservers.append((center, token))
+    }
+
+    private func registerSystemStateObservers() {
+        guard systemObservers.isEmpty else { return }
+        let ws = workspaceNotificationCenter
+        observe(ws, NSWorkspace.willSleepNotification) { [weak self] in self?.suspendPolling(reason: .systemSleep) }
+        observe(ws, NSWorkspace.screensDidSleepNotification) { [weak self] in self?.suspendPolling(reason: .screenSleep) }
+        observe(ws, NSWorkspace.didWakeNotification) { [weak self] in self?.resumePolling(clearing: [.systemSleep]) }
+        observe(ws, NSWorkspace.screensDidWakeNotification) { [weak self] in self?.resumePolling(clearing: [.screenSleep, .systemSleep]) }
+        observe(distributedNotificationCenter, Self.screenIsLockedNotification) { [weak self] in self?.suspendPolling(reason: .screenLocked) }
+        observe(distributedNotificationCenter, Self.screenIsUnlockedNotification) { [weak self] in self?.resumePolling(clearing: [.screenLocked, .screenSleep, .systemSleep]) }
+    }
+
+    private func removeSystemStateObservers() {
+        for (center, observer) in systemObservers { center.removeObserver(observer) }
+        systemObservers.removeAll()
+    }
+
+    private func suspendPolling(reason: SystemSuspensionReason) {
+        suspensionReasons.insert(reason)
+        invalidatePollerTimer()
+    }
+
+    private func resumePolling(clearing reasons: Set<SystemSuspensionReason>) {
+        suspensionReasons.subtract(reasons)
+        if suspensionReasons.isEmpty && isMonitoring {
+            startPollerTimer()
+            pollOnce()
+        }
     }
 
     func pause(for duration: TimeInterval) {
@@ -223,9 +335,7 @@ final class ClipboardLibrary: ObservableObject {
         cancelPauseTimer()
         let interval = max(0.05, deadline.timeIntervalSince(now()))
         let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.checkTimedPauseExpiration()
-            }
+            MainActor.assumeIsolated { _ = self?.checkTimedPauseExpiration() }
         }
         timer.tolerance = min(1.0, interval * 0.05)
         RunLoop.main.add(timer, forMode: .common)
@@ -300,6 +410,7 @@ final class ClipboardLibrary: ObservableObject {
     }
 
     func clearUnpinned() {
+        mutationGeneration &+= 1
         let removedItems = items.filter { !$0.isPinned }
         items.removeAll { !$0.isPinned }
         if persistsHistory {
@@ -314,6 +425,7 @@ final class ClipboardLibrary: ObservableObject {
     }
 
     func clearAll() {
+        mutationGeneration &+= 1
         items.removeAll()
         if persistsHistory {
             store.clearAll()
@@ -366,22 +478,26 @@ final class ClipboardLibrary: ObservableObject {
     func captureFromPasteboard(
         _ targetPasteboard: NSPasteboard,
         frontmostApp: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
+        attributedApp: AppAttribution? = nil,
         capturedAt: Date = .now
     ) async -> PasteItem? {
         guard let payload = PasteboardReader.readPayload(
             from: targetPasteboard,
             filterSensitiveContent: filterSensitiveContent,
+            ignoreSecrets: ignoreSecrets,
             customIgnoredBundleIDs: Set(ignoredBundleIDs),
             frontmostApp: frontmostApp,
+            attributedApp: attributedApp,
             capturedAt: capturedAt
         ) else {
             return nil
         }
         let targetStore = activeStore
+        let generation = mutationGeneration
         guard let item = await ingestWorker.ingest(payload, into: targetStore) else {
             return nil
         }
-        guard !isPaused else {
+        guard !isPaused && mutationGeneration == generation else {
             if targetStore !== activeStore || !items.contains(where: { $0.contentHash == item.contentHash }) {
                 targetStore.deleteUnreferencedBlobs(relativePaths: item.blobPaths, keeping: Set(items.flatMap(\.blobPaths)))
             }
@@ -392,23 +508,29 @@ final class ClipboardLibrary: ObservableObject {
         return item
     }
 
-    func pollOnce() {
+    func pollOnce(attributedApp: AppAttribution? = nil) {
+        guard suspensionReasons.isEmpty else { return }
         _ = checkTimedPauseExpiration()
         guard !isPaused, pasteboard.changeCount != lastChangeCount else { return }
         lastChangeCount = pasteboard.changeCount
         guard let payload = PasteboardReader.readPayload(
             from: pasteboard,
             filterSensitiveContent: filterSensitiveContent,
-            customIgnoredBundleIDs: Set(ignoredBundleIDs)
+            ignoreSecrets: ignoreSecrets,
+            customIgnoredBundleIDs: Set(ignoredBundleIDs),
+            attributedApp: attributedApp
         ) else {
             return
         }
         let worker = ingestWorker
         let targetStore = activeStore
-        Task { [weak self] in
+        let generation = mutationGeneration
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.inFlightIngestTasks.removeValue(forKey: taskID) }
             guard let item = await worker.ingest(payload, into: targetStore) else { return }
             guard let self else { return }
-            guard !self.isPaused else {
+            guard !self.isPaused && self.mutationGeneration == generation else {
                 targetStore.deleteUnreferencedBlobs(
                     relativePaths: item.blobPaths,
                     keeping: Set(self.items.flatMap(\.blobPaths))
@@ -418,6 +540,7 @@ final class ClipboardLibrary: ObservableObject {
             self.migrateBlobsIfStoreChanged(for: item, writtenTo: targetStore)
             self.add(item)
         }
+        inFlightIngestTasks[taskID] = task
     }
 
     func add(_ item: PasteItem) {
