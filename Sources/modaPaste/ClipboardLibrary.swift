@@ -40,6 +40,7 @@ final class ClipboardLibrary: ObservableObject {
                     sessionStore.clearAll()
                 }
             } else {
+                mutationGeneration &+= 1
                 let blobPaths = items.flatMap(\.blobPaths)
                 store.copyBlobs(relativePaths: blobPaths, to: sessionStore)
                 defaults.removeObject(forKey: Keys.history)
@@ -200,6 +201,8 @@ final class ClipboardLibrary: ObservableObject {
     }
 
     deinit {
+        poller?.invalidate()
+        pauseTimer?.invalidate()
         for (center, observer) in systemObservers { center.removeObserver(observer) }
     }
 
@@ -220,13 +223,14 @@ final class ClipboardLibrary: ObservableObject {
 
     func stop() {
         isMonitoring = false
+        mutationGeneration &+= 1
+        suspensionReasons.removeAll()
         invalidatePollerTimer()
         cancelPauseTimer()
         removeSystemStateObservers()
         for task in inFlightIngestTasks.values {
             task.cancel()
         }
-        inFlightIngestTasks.removeAll()
     }
 
     func waitForPendingIngests() async {
@@ -494,17 +498,18 @@ final class ClipboardLibrary: ObservableObject {
         }
         let targetStore = activeStore
         let generation = mutationGeneration
-        guard let item = await ingestWorker.ingest(payload, into: targetStore) else {
+        guard let result = await ingestWorker.ingestReservingBlobs(payload, into: targetStore) else {
             return nil
         }
-        guard !isPaused && mutationGeneration == generation else {
-            if targetStore !== activeStore || !items.contains(where: { $0.contentHash == item.contentHash }) {
-                targetStore.deleteUnreferencedBlobs(relativePaths: item.blobPaths, keeping: Set(items.flatMap(\.blobPaths)))
-            }
+        let (item, reservation) = result
+        defer { reservation.release() }
+        guard !Task.isCancelled && !isPaused && mutationGeneration == generation else {
+            reservation.release()
+            let keepOnTarget: Set<String> = (targetStore === activeStore) ? Set(items.flatMap(\.blobPaths)) : []
+            targetStore.deleteUnreferencedBlobs(relativePaths: item.blobPaths, keeping: keepOnTarget)
             return nil
         }
-        migrateBlobsIfStoreChanged(for: item, writtenTo: targetStore)
-        add(item)
+        commitIngestedItem(item, writtenTo: targetStore, reservation: reservation)
         return item
     }
 
@@ -528,19 +533,40 @@ final class ClipboardLibrary: ObservableObject {
         let taskID = UUID()
         let task = Task { @MainActor [weak self] in
             defer { self?.inFlightIngestTasks.removeValue(forKey: taskID) }
-            guard let item = await worker.ingest(payload, into: targetStore) else { return }
-            guard let self else { return }
-            guard !self.isPaused && self.mutationGeneration == generation else {
-                targetStore.deleteUnreferencedBlobs(
-                    relativePaths: item.blobPaths,
-                    keeping: Set(self.items.flatMap(\.blobPaths))
-                )
+            guard let result = await worker.ingestReservingBlobs(payload, into: targetStore) else { return }
+            let (item, reservation) = result
+            defer { reservation.release() }
+            guard let self else {
+                reservation.release()
+                targetStore.deleteUnreferencedBlobs(relativePaths: item.blobPaths)
                 return
             }
-            self.migrateBlobsIfStoreChanged(for: item, writtenTo: targetStore)
-            self.add(item)
+            guard !Task.isCancelled && !self.isPaused && self.mutationGeneration == generation else {
+                reservation.release()
+                let keepOnTarget: Set<String> = (targetStore === self.activeStore) ? Set(self.items.flatMap(\.blobPaths)) : []
+                targetStore.deleteUnreferencedBlobs(relativePaths: item.blobPaths, keeping: keepOnTarget)
+                return
+            }
+            self.commitIngestedItem(item, writtenTo: targetStore, reservation: reservation)
         }
         inFlightIngestTasks[taskID] = task
+    }
+
+    private func commitIngestedItem(_ item: PasteItem, writtenTo targetStore: HistoryStore, reservation: BlobReservation) {
+        let currentStore = activeStore
+        if targetStore !== currentStore {
+            let migratedReservation = BlobReservation(store: currentStore, paths: item.blobPaths)
+            defer { migratedReservation.release() }
+            targetStore.copyBlobs(relativePaths: item.blobPaths, to: currentStore)
+            add(item)
+            reservation.release()
+            if targetStore === sessionStore {
+                targetStore.deleteUnreferencedBlobs(relativePaths: item.blobPaths)
+            }
+        } else {
+            add(item)
+            reservation.release()
+        }
     }
 
     func add(_ item: PasteItem) {
@@ -585,15 +611,6 @@ final class ClipboardLibrary: ObservableObject {
             store.touch(id: item.id, at: date)
         }
         sortItems()
-    }
-
-    private func migrateBlobsIfStoreChanged(for item: PasteItem, writtenTo targetStore: HistoryStore) {
-        let currentStore = activeStore
-        guard targetStore !== currentStore else { return }
-        targetStore.copyBlobs(relativePaths: item.blobPaths, to: currentStore)
-        if targetStore === sessionStore {
-            targetStore.deleteUnreferencedBlobs(relativePaths: item.blobPaths)
-        }
     }
 
     private func sortItems() {

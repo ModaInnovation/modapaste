@@ -4,6 +4,40 @@ import SQLite3
 
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
+final class BlobReservation: @unchecked Sendable {
+    private let store: HistoryStore
+    private let state = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+    init(store: HistoryStore, paths: [String] = []) {
+        self.store = store
+        let valid = paths.filter { !$0.isEmpty }
+        if !valid.isEmpty {
+            store.reserveBlobPaths(valid)
+            state.withLock { $0.append(contentsOf: valid) }
+        }
+    }
+
+    func add(_ relativePath: String) {
+        guard !relativePath.isEmpty else { return }
+        store.reserveBlobPaths([relativePath])
+        state.withLock { $0.append(relativePath) }
+    }
+
+    func release() {
+        let paths = state.withLock { current -> [String] in
+            defer { current.removeAll() }
+            return current
+        }
+        if !paths.isEmpty {
+            store.releaseBlobPaths(paths)
+        }
+    }
+
+    deinit {
+        release()
+    }
+}
+
 final class HistoryStore: @unchecked Sendable {
     static let defaultDirectoryName = "modaPaste"
     static let databaseFileName = "history.sqlite"
@@ -22,6 +56,7 @@ final class HistoryStore: @unchecked Sendable {
 
     private let lock = OSAllocatedUnfairLock()
     private var db: OpaquePointer?
+    private var inFlightBlobReservations: [String: Int] = [:]
 
     static func defaultBaseDirectoryURL(fileManager: FileManager = .default) -> URL {
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -56,11 +91,21 @@ final class HistoryStore: @unchecked Sendable {
         in directory: URL = FileManager.default.temporaryDirectory,
         excluding excludedURLs: Set<URL> = []
     ) -> Int {
-        guard let entries = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return 0 }
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey]
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
         let excludedKeys = Set(excludedURLs.map(normalizedDirectoryKey))
         let activeKeys = activeSessionDirectories.withLock { $0 }
         var removedCount = 0
         for entry in entries where entry.lastPathComponent.hasPrefix(sessionDirectoryPrefix) {
+            guard let values = try? entry.resourceValues(forKeys: keys),
+                  values.isSymbolicLink != true,
+                  values.isDirectory == true else {
+                continue
+            }
             let key = normalizedDirectoryKey(entry)
             if !excludedKeys.contains(key), !activeKeys.contains(key), (try? FileManager.default.removeItem(at: entry)) != nil {
                 removedCount += 1
@@ -93,6 +138,17 @@ final class HistoryStore: @unchecked Sendable {
         self.isEphemeralDirectory = isEphemeralDirectory
         self.databaseURL = inMemory ? nil : self.baseDirectoryURL.appendingPathComponent(Self.databaseFileName)
 
+        let registeredKey: String? = isEphemeralDirectory ? Self.normalizedDirectoryKey(self.baseDirectoryURL) : nil
+        if let registeredKey {
+            Self.activeSessionDirectories.withLock { _ = $0.insert(registeredKey) }
+        }
+        var initSucceeded = false
+        defer {
+            if !initSucceeded, let registeredKey {
+                Self.activeSessionDirectories.withLock { _ = $0.remove(registeredKey) }
+            }
+        }
+
         try Self.ensurePrivateDirectory(self.baseDirectoryURL)
         try Self.ensurePrivateDirectory(self.blobsDirectoryURL)
         try Self.ensurePrivateDirectory(self.thumbsDirectoryURL)
@@ -115,11 +171,13 @@ final class HistoryStore: @unchecked Sendable {
             )
         }
 
-        try configureAndMigrateSchema()
-        if isEphemeralDirectory {
-            let key = Self.normalizedDirectoryKey(self.baseDirectoryURL)
-            Self.activeSessionDirectories.withLock { _ = $0.insert(key) }
+        do {
+            try configureAndMigrateSchema()
+        } catch {
+            close()
+            throw error
         }
+        initSucceeded = true
     }
 
     deinit {
@@ -202,12 +260,30 @@ final class HistoryStore: @unchecked Sendable {
         }
     }
 
+    func reserveBlobPaths(_ relativePaths: [String]) {
+        lock.withLock {
+            for path in relativePaths where !path.isEmpty {
+                inFlightBlobReservations[path, default: 0] += 1
+            }
+        }
+    }
+
+    func releaseBlobPaths(_ relativePaths: [String]) {
+        lock.withLock {
+            for path in relativePaths where !path.isEmpty {
+                guard let count = inFlightBlobReservations[path] else { continue }
+                if count <= 1 {
+                    inFlightBlobReservations.removeValue(forKey: path)
+                } else {
+                    inFlightBlobReservations[path] = count - 1
+                }
+            }
+        }
+    }
+
     func deleteUnreferencedBlobs(relativePaths: [String], keeping stillReferenced: Set<String> = []) {
         lock.withLock {
-            var protected = stillReferenced
-            if let db {
-                protected.formUnion(allReferencedBlobPathsLocked(db: db))
-            }
+            let protected = stillReferenced.union(allProtectedBlobPathsLocked(db: db))
             deleteBlobFilesLocked(relativePaths: relativePaths.filter { !protected.contains($0) })
         }
     }
@@ -441,7 +517,7 @@ final class HistoryStore: @unchecked Sendable {
                 _ = execChecked(db: db, sql: "ROLLBACK;")
                 return []
             }
-            let referenced = allReferencedBlobPathsLocked(db: db)
+            let referenced = allProtectedBlobPathsLocked(db: db)
             let toDelete = candidates.filter { !referenced.contains($0) }
             deleteBlobFilesLocked(relativePaths: toDelete)
             return toDelete
@@ -460,7 +536,7 @@ final class HistoryStore: @unchecked Sendable {
                 _ = execChecked(db: db, sql: "ROLLBACK;")
                 return []
             }
-            let referenced = allReferencedBlobPathsLocked(db: db)
+            let referenced = allProtectedBlobPathsLocked(db: db)
             let toDelete = candidates.filter { !referenced.contains($0) }
             deleteBlobFilesLocked(relativePaths: toDelete)
             _ = checkpointWALTruncateLocked(db: db)
@@ -480,7 +556,7 @@ final class HistoryStore: @unchecked Sendable {
                 _ = execChecked(db: db, sql: "ROLLBACK;")
                 return []
             }
-            let referenced = allReferencedBlobPathsLocked(db: db)
+            let referenced = allProtectedBlobPathsLocked(db: db)
             let toDelete = candidates.filter { !referenced.contains($0) }
             deleteBlobFilesLocked(relativePaths: toDelete)
             _ = cleanupOrphanedBlobsLocked(db: db)
@@ -552,7 +628,7 @@ final class HistoryStore: @unchecked Sendable {
                 return []
             }
 
-            let referenced = allReferencedBlobPathsLocked(db: db)
+            let referenced = allProtectedBlobPathsLocked(db: db)
             let toDelete = candidateBlobs.filter { !referenced.contains($0) }
             deleteBlobFilesLocked(relativePaths: toDelete)
             return toDelete
@@ -593,8 +669,14 @@ final class HistoryStore: @unchecked Sendable {
 
     // MARK: - Private SQLite Helpers (must hold `lock`)
 
+    private func allProtectedBlobPathsLocked(db: OpaquePointer?) -> Set<String> {
+        var protected = db.map(allReferencedBlobPathsLocked(db:)) ?? []
+        protected.formUnion(inFlightBlobReservations.keys)
+        return protected
+    }
+
     private func cleanupOrphanedBlobsLocked(db: OpaquePointer) -> Int {
-        let referenced = allReferencedBlobPathsLocked(db: db)
+        let referenced = allProtectedBlobPathsLocked(db: db)
         let fm = FileManager.default
         var removedCount = 0
         for subdir in [Self.blobsDirectoryName, Self.thumbsDirectoryName] {

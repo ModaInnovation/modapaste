@@ -62,30 +62,80 @@ enum PrivacyPolicy {
     static let defaultBlockedBundleIDs: Set<String> = Set(defaultProtectedApps.map(\.bundleID))
         .union(additionalProtectedBundleIDs)
 
-    private static let secretMarkerSubstrings = [
-        "PRIVATE KEY", "sk-", "ghp_", "github_pat_", "AKIA", "AIza", "hf_", "npm_", "xox", "eyJ",
+    private struct SecretRule {
+        let marker: String
+        let regex: NSRegularExpression
+        let validator: ((String) -> Bool)?
+
+        init(_ marker: String, _ pattern: String, validator: ((String) -> Bool)? = nil) {
+            self.marker = marker
+            self.regex = try! NSRegularExpression(pattern: pattern)
+            self.validator = validator
+        }
+    }
+
+    private static let uuidRegex = try! NSRegularExpression(
+        pattern: #"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"#
+    )
+
+    private static let secretRules: [SecretRule] = [
+        SecretRule("PRIVATE KEY", #"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----"#),
+        SecretRule("sk_", #"(?<![A-Za-z0-9_])sk_(?:live|test)_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#),
+        SecretRule("sk-ant-", #"(?<![A-Za-z0-9_-])sk-ant-(?:api|admin)\d{2}-([A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])"#, validator: isHighEntropySecretBody),
+        SecretRule("sk-or-v1-", #"(?<![A-Za-z0-9_-])sk-or-v1-[0-9a-fA-F]{32,}(?![A-Za-z0-9_-])"#),
+        SecretRule("sk-proj-", #"(?<![A-Za-z0-9_-])sk-proj-([A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])"#, validator: isHighEntropySecretBody),
+        SecretRule("sk-svcacct-", #"(?<![A-Za-z0-9_-])sk-svcacct-([A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])"#, validator: isHighEntropySecretBody),
+        SecretRule("sk-", #"(?<![A-Za-z0-9_-])sk-([A-Za-z0-9]{20,})(?![A-Za-z0-9_-])"#, validator: isHighEntropySecretBody),
+        SecretRule("ghp_", #"(?<![A-Za-z0-9_])ghp_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#),
+        SecretRule("github_pat_", #"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"#),
+        SecretRule("AKIA", #"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"#),
+        SecretRule("AIza", #"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}(?![A-Za-z0-9_-])"#),
+        SecretRule("hf_", #"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#),
+        SecretRule("npm_", #"(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#),
+        SecretRule("xox", #"(?<![A-Za-z0-9_-])xox[bpa]-[A-Za-z0-9-]{16,}(?![A-Za-z0-9_-])"#),
+        SecretRule("eyJ", #"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.ey[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"#),
     ]
 
-    private static let secretPatterns: [NSRegularExpression] = [
-        #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"#,
-        #"(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|svcacct|live|test|or-v1)-[A-Za-z0-9_-]{16,}|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{20,}|[A-Za-z0-9_]{20,})(?![A-Za-z0-9_-])"#,
-        #"(?<![A-Za-z0-9_])ghp_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#,
-        #"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"#,
-        #"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"#,
-        #"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}(?![A-Za-z0-9_-])"#,
-        #"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#,
-        #"(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"#,
-        #"(?<![A-Za-z0-9_-])xox[bpa]-[A-Za-z0-9-]{16,}(?![A-Za-z0-9_-])"#,
-        #"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.ey[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"#,
-    ].map { try! NSRegularExpression(pattern: $0) }
-
-    static func containsHighConfidenceSecret(_ text: String) -> Bool {
-        guard !text.isEmpty,
-              secretMarkerSubstrings.contains(where: { text.contains($0) }) else {
+    private static func isHighEntropySecretBody(_ body: String) -> Bool {
+        let range = NSRange(body.startIndex..<body.endIndex, in: body)
+        if uuidRegex.firstMatch(in: body, range: range) != nil {
             return false
         }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return secretPatterns.contains { $0.firstMatch(in: text, range: range) != nil }
+        var hasLower = false, hasUpper = false, hasDigit = false, hasSeparator = false
+        var distinct = Set<UInt8>()
+        for byte in body.utf8 {
+            distinct.insert(byte)
+            if (0x61...0x7A).contains(byte) { hasLower = true }
+            else if (0x41...0x5A).contains(byte) { hasUpper = true }
+            else if (0x30...0x39).contains(byte) { hasDigit = true }
+            else if byte == 0x2D || byte == 0x5F { hasSeparator = true }
+        }
+        guard hasDigit, (hasLower || hasUpper), distinct.count >= 8 else { return false }
+        return !hasSeparator || (hasLower && hasUpper && hasDigit)
+    }
+
+    static func containsHighConfidenceSecret(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        var fullRange: NSRange?
+        for rule in secretRules where text.contains(rule.marker) {
+            let range = fullRange ?? NSRange(text.startIndex..<text.endIndex, in: text)
+            fullRange = range
+            guard let validator = rule.validator else {
+                if rule.regex.firstMatch(in: text, range: range) != nil { return true }
+                continue
+            }
+            var matched = false
+            rule.regex.enumerateMatches(in: text, range: range) { result, _, stop in
+                guard let result, result.numberOfRanges > 1,
+                      let bodyRange = Range(result.range(at: 1), in: text) else { return }
+                if validator(String(text[bodyRange])) {
+                    matched = true
+                    stop.pointee = true
+                }
+            }
+            if matched { return true }
+        }
+        return false
     }
 
     static func allPasteboardTypes(in pasteboard: NSPasteboard) -> Set<String> {

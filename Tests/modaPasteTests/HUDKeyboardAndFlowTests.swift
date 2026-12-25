@@ -874,6 +874,23 @@ struct HUDKeyboardAndFlowTests {
         controller.handleExternalAppSwitch(to: AppAttribution(bundleID: "com.apple.Safari", name: "Safari"))
         await library.waitForPendingIngests()
         #expect(library.items.count == 1 && library.items.first?.text == "copied-in-notes" && library.items.first?.sourceBundleID == "com.apple.Notes")
+
+        // P2-4: Switching through modaPaste clears stale external attribution so a copy inside modaPaste is not attributed to Safari.
+        controller.handleExternalAppSwitch(to: AppAttribution(bundleID: "com.modainnovation.modapaste", name: "modaPaste"), isCurrentApp: true)
+        pb.clearContents(); pb.setString("copied-in-modapaste", forType: .string)
+        controller.handleExternalAppSwitch(to: AppAttribution(bundleID: "com.apple.TextEdit", name: "TextEdit"))
+        await library.waitForPendingIngests()
+        #expect(library.items.count == 1 && library.items.first?.text == "copied-in-notes")
+
+        // P2-4: Explicit unbundled attributedApp (bundleID == nil) must not inherit incoming frontmostApp bundle ID.
+        let unbundledPayload = PasteboardReader.readPayload(
+            from: pb,
+            filterSensitiveContent: true,
+            customIgnoredBundleIDs: [],
+            frontmostApp: .current,
+            attributedApp: AppAttribution(bundleID: nil, name: "cli-tool")
+        )
+        #expect(unbundledPayload?.sourceBundleID == nil && unbundledPayload?.sourceApp == "cli-tool")
     }
 
     @MainActor

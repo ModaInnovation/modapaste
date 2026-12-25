@@ -55,6 +55,23 @@ enum PasteboardReader {
         NSPasteboard.PasteboardType.tabularText.rawValue.lowercased(),
     ]
     private static let officeFlavorPrefixes = ["com.microsoft.excel", "com.apple.iwork.", "org.openxmlformats."]
+    private static let knownImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff", "svg", "avif", "ico",
+    ]
+    private static let imageFormatQueryKeys: Set<String> = ["format", "fm", "f", "ext", "type", "output", "image_format"]
+    private static let extensionlessImageCDNHosts: Set<String> = [
+        "images.unsplash.com", "plus.unsplash.com", "pbs.twimg.com",
+        "lh3.googleusercontent.com", "lh4.googleusercontent.com", "lh5.googleusercontent.com", "lh6.googleusercontent.com",
+        "images.pexels.com", "images.ctfassets.net", "res.cloudinary.com", "miro.medium.com",
+        "cdn.discordapp.com", "media.discordapp.net", "avatars.githubusercontent.com",
+        "user-images.githubusercontent.com", "private-user-images.githubusercontent.com", "camo.githubusercontent.com",
+        "i.imgur.com", "i.redd.it", "preview.redd.it", "cdn.sanity.io", "img.youtube.com", "i.ytimg.com",
+    ]
+    private static let htmlNoiseRegexes: [NSRegularExpression] = [
+        #"<(head|style|script)\b[^>]*>.*?</\1>"#,
+        #"<!--.*?-->"#,
+    ].map { try! NSRegularExpression(pattern: $0, options: [.caseInsensitive, .dotMatchesLineSeparators]) }
+    private static let htmlTagRegex = try! NSRegularExpression(pattern: #"<[^>]+>"#)
 
     @MainActor
     static func readPayload(
@@ -66,9 +83,10 @@ enum PasteboardReader {
         attributedApp: AppAttribution? = nil,
         capturedAt: Date = .now
     ) -> CapturedPasteboardPayload? {
+        let effectiveFrontmostBundleID: String? = (attributedApp != nil) ? attributedApp?.bundleID : frontmostApp?.bundleIdentifier
         let sourceBundleID = PrivacyPolicy.resolveSourceBundleID(
             pasteboard: pasteboard,
-            frontmostBundleID: attributedApp?.bundleID ?? frontmostApp?.bundleIdentifier
+            frontmostBundleID: effectiveFrontmostBundleID
         )
         let pasteboardTypes = PrivacyPolicy.allPasteboardTypes(in: pasteboard)
         guard !PrivacyPolicy.shouldBlock(
@@ -97,17 +115,18 @@ enum PasteboardReader {
             return makePayload(.files(paths))
         }
 
-        // Priority 2 vs 3: Text (when no image is present, or when text/table/rich flavors accompany a preview image).
+        // Priority 2 vs 3: Text (when no image is present, or when positive text/document/tabular evidence accompanies an image).
         let rawText = pasteboard.string(forType: .string)
+        let htmlData = pasteboard.data(forType: .html).flatMap { $0.isEmpty ? nil : $0 }
         let tiffData = pasteboard.data(forType: .tiff).flatMap { $0.isEmpty ? nil : $0 }
         let otherImageData = (pngData == nil && tiffData == nil) ? firstOtherImageData(from: pasteboard, types: pasteboardTypes) : nil
         let hasAnyImage = pngData != nil || tiffData != nil || otherImageData != nil
 
-        if let value = rawText, !hasAnyImage || shouldPrioritizeTextOverImage(text: value, pasteboardTypes: pasteboardTypes, sourceBundleID: sourceBundleID) {
+        if let value = rawText, !hasAnyImage || shouldPrioritizeTextOverImage(text: value, pasteboardTypes: pasteboardTypes, htmlData: htmlData, sourceBundleID: sourceBundleID) {
             guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   value.utf8.count <= ClipboardIngestWorker.maxTextByteCount,
                   !(ignoreSecrets && PrivacyPolicy.containsHighConfidenceSecret(value)) else { return nil }
-            let (richData, richExtension) = readRichPayload(from: pasteboard)
+            let (richData, richExtension) = readRichPayload(from: pasteboard, htmlData: htmlData)
             return makePayload(.text(value, richData: richData, richExtension: richExtension))
         }
 
@@ -126,9 +145,18 @@ enum PasteboardReader {
         bundleID.map { !$0.isEmpty && pureImageBundleIDs.contains($0.lowercased()) } ?? false
     }
 
-    static func shouldPrioritizeTextOverImage(text: String, pasteboardTypes: Set<String>, sourceBundleID: String?) -> Bool {
+    static func shouldPrioritizeTextOverImage(
+        text: String,
+        pasteboardTypes: Set<String>,
+        htmlData: Data? = nil,
+        sourceBundleID: String?
+    ) -> Bool {
         guard hasMeaningfulText(text), !isPureImageApp(bundleID: sourceBundleID) else { return false }
-        return hasTabularOrRTFFlavor(in: pasteboardTypes) || !isBareImageURLOrFilename(text)
+        if hasTabularOrRTFFlavor(in: pasteboardTypes) { return true }
+        if let htmlData, !htmlData.isEmpty, !isBareImageURLOrFilename(text), htmlHasNonImageMeaningfulText(htmlData) {
+            return true
+        }
+        return false
     }
 
     static func hasPNGSignature(_ data: Data) -> Bool {
@@ -146,26 +174,56 @@ enum PasteboardReader {
         }
     }
 
-    private static func isBareImageURLOrFilename(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return false }
-        let path: String
-        if let components = URLComponents(string: trimmed),
-           let scheme = components.scheme?.lowercased(),
-           (scheme == "http" || scheme == "https"), components.host != nil {
-            path = components.path
-        } else {
-            path = trimmed
-        }
-        let ext = URL(fileURLWithPath: path).pathExtension
-        return !ext.isEmpty && (UTType(filenameExtension: ext)?.conforms(to: .image) == true)
+    private static func isImageExtension(_ ext: String) -> Bool {
+        let lower = ext.lowercased()
+        guard !lower.isEmpty else { return false }
+        return knownImageExtensions.contains(lower) || (UTType(filenameExtension: lower)?.conforms(to: .image) == true)
     }
 
-    private static func readRichPayload(from pasteboard: NSPasteboard) -> (Data?, String?) {
-        for (type, ext) in [(NSPasteboard.PasteboardType.rtf, "rtf"), (.html, "html")] {
-            if let data = pasteboard.data(forType: type), !data.isEmpty, data.count <= ClipboardIngestWorker.maxRichBlobByteCount {
-                return (data, ext)
-            }
+    static func isBareImageURLOrFilename(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.rangeOfCharacter(from: .newlines) == nil,
+              !trimmed.contains("\t") else { return false }
+        if trimmed.lowercased().hasPrefix("data:image/") { return true }
+        if trimmed.rangeOfCharacter(from: .whitespaces) == nil,
+           let components = URLComponents(string: trimmed),
+           let scheme = components.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           let host = components.host?.lowercased(), !host.isEmpty {
+            if isImageExtension(URL(fileURLWithPath: components.path).pathExtension) { return true }
+            if let items = components.queryItems, items.contains(where: { item in
+                guard imageFormatQueryKeys.contains(item.name.lowercased()), let value = item.value?.lowercased() else { return false }
+                return value.hasPrefix("image/") || isImageExtension(value)
+            }) { return true }
+            if extensionlessImageCDNHosts.contains(host) || (host.hasPrefix("images.") && components.path.count > 1) { return true }
+            if host == "github.com", components.path.hasPrefix("/user-attachments/assets/") { return true }
+            return false
+        }
+        guard trimmed.count <= 512 else { return false }
+        return isImageExtension(URL(fileURLWithPath: trimmed).pathExtension)
+    }
+
+    private static func htmlHasNonImageMeaningfulText(_ htmlData: Data) -> Bool {
+        let slice = htmlData.prefix(256 * 1024)
+        guard var html = String(data: slice, encoding: .utf8) ?? String(data: slice, encoding: .utf16) else { return false }
+        for regex in htmlNoiseRegexes {
+            html = regex.stringByReplacingMatches(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html), withTemplate: " ")
+        }
+        var text = htmlTagRegex.stringByReplacingMatches(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html), withTemplate: " ")
+        for (entity, replacement) in [("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'")] {
+            text = text.replacingOccurrences(of: entity, with: replacement)
+        }
+        let visible = text.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return !visible.isEmpty && !isBareImageURLOrFilename(visible)
+    }
+
+    private static func readRichPayload(from pasteboard: NSPasteboard, htmlData: Data?) -> (Data?, String?) {
+        if let rtf = pasteboard.data(forType: .rtf), !rtf.isEmpty, rtf.count <= ClipboardIngestWorker.maxRichBlobByteCount {
+            return (rtf, "rtf")
+        }
+        if let htmlData, !htmlData.isEmpty, htmlData.count <= ClipboardIngestWorker.maxRichBlobByteCount {
+            return (htmlData, "html")
         }
         return (nil, nil)
     }
@@ -184,13 +242,14 @@ enum PasteboardReader {
         attributedApp: AppAttribution? = nil
     ) -> String? {
         guard let sourceBundleID, !sourceBundleID.isEmpty else {
-            return attributedApp?.name ?? frontmostApp?.localizedName
+            return attributedApp != nil ? attributedApp?.name : frontmostApp?.localizedName
         }
-        if let attributedApp, attributedApp.bundleID?.caseInsensitiveCompare(sourceBundleID) == .orderedSame,
-           let name = attributedApp.name, !name.isEmpty {
-            return name
-        }
-        if let frontmostApp, frontmostApp.bundleIdentifier?.caseInsensitiveCompare(sourceBundleID) == .orderedSame {
+        if let attributedApp {
+            if attributedApp.bundleID?.caseInsensitiveCompare(sourceBundleID) == .orderedSame,
+               let name = attributedApp.name, !name.isEmpty {
+                return name
+            }
+        } else if let frontmostApp, frontmostApp.bundleIdentifier?.caseInsensitiveCompare(sourceBundleID) == .orderedSame {
             return frontmostApp.localizedName
         }
         if let name = NSRunningApplication.runningApplications(withBundleIdentifier: sourceBundleID).first?.localizedName, !name.isEmpty {
@@ -244,20 +303,33 @@ actor ClipboardIngestWorker {
     }
 
     func ingest(_ payload: CapturedPasteboardPayload, into targetStore: HistoryStore? = nil) -> PasteItem? {
+        guard let result = ingestReservingBlobs(payload, into: targetStore) else { return nil }
+        result.reservation.release()
+        return result.item
+    }
+
+    func ingestReservingBlobs(
+        _ payload: CapturedPasteboardPayload,
+        into targetStore: HistoryStore? = nil
+    ) -> (item: PasteItem, reservation: BlobReservation)? {
         let destination = targetStore ?? store
-        if let item = ingestContent(payload.content, payload: payload, into: destination) {
-            return item
+        let reservation = BlobReservation(store: destination)
+        if let item = ingestContent(payload.content, payload: payload, into: destination, reservation: reservation) {
+            return (item, reservation)
         }
-        if let fallback = payload.fallbackContent {
-            return ingestContent(fallback, payload: payload, into: destination)
+        if let fallback = payload.fallbackContent,
+           let item = ingestContent(fallback, payload: payload, into: destination, reservation: reservation) {
+            return (item, reservation)
         }
+        reservation.release()
         return nil
     }
 
     private func ingestContent(
         _ content: CapturedPasteboardPayload.Content,
         payload: CapturedPasteboardPayload,
-        into destination: HistoryStore
+        into destination: HistoryStore,
+        reservation: BlobReservation
     ) -> PasteItem? {
         switch content {
         case .files(let paths):
@@ -280,7 +352,8 @@ actor ClipboardIngestWorker {
             guard let artifacts = Self.processAndStoreImage(
                 rawData: rawData,
                 isPNG: isPNG,
-                into: destination
+                into: destination,
+                reservation: reservation
             ) else { return nil }
             return PasteItem(
                 kind: .image,
@@ -310,6 +383,7 @@ actor ClipboardIngestWorker {
                !richData.isEmpty,
                richData.count <= Self.maxRichBlobByteCount {
                 let relativePath = "\(HistoryStore.blobsDirectoryName)/\(hash).\(richExtension)"
+                reservation.add(relativePath)
                 if (try? destination.writeBlob(data: richData, relativePath: relativePath)) != nil {
                     richBlobPath = relativePath
                 }
@@ -343,7 +417,8 @@ actor ClipboardIngestWorker {
     static func processAndStoreImage(
         rawData: Data,
         isPNG: Bool,
-        into store: HistoryStore
+        into store: HistoryStore,
+        reservation: BlobReservation? = nil
     ) -> ProcessedImageArtifacts? {
         guard !rawData.isEmpty, rawData.count <= maxImageByteCount else { return nil }
         let pngData: Data
@@ -360,6 +435,11 @@ actor ClipboardIngestWorker {
 
         let hash = ClipboardClassifier.sha256Hex(kind: .image, payload: pngData)
         let imageRelPath = "\(HistoryStore.blobsDirectoryName)/\(hash).png"
+        let ownReservation = reservation == nil ? BlobReservation(store: store) : nil
+        let activeReservation = reservation ?? ownReservation
+        defer { ownReservation?.release() }
+
+        activeReservation?.add(imageRelPath)
         do {
             try store.writeBlob(data: pngData, relativePath: imageRelPath)
         } catch {
@@ -370,6 +450,7 @@ actor ClipboardIngestWorker {
         var thumbRelPath: String?
         if let jpegData = metadata.thumbnailJPEG {
             let candidate = "\(HistoryStore.thumbsDirectoryName)/\(hash).jpg"
+            activeReservation?.add(candidate)
             if (try? store.writeBlob(data: jpegData, relativePath: candidate)) != nil {
                 thumbRelPath = candidate
             }

@@ -357,7 +357,10 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         if let outgoing = lastExternalAppAttribution {
             library.pollOnce(attributedApp: outgoing)
         }
-        guard !isCurrentApp, let incoming else { return }
+        if isCurrentApp {
+            lastExternalAppAttribution = nil
+            return
+        }
         lastExternalAppAttribution = incoming
         if let runningApp {
             lastExternalApp = runningApp
