@@ -7,6 +7,8 @@ import ModaHotKey
 
 enum PasteHotKeyAction: String, CaseIterable, HotKeyAction {
     case togglePanel
+    case togglePasteStack
+    case pasteNextFromStack
 
     static let defaultTogglePanelCombo = KeyCombo(
         code: UInt32(kVK_ANSI_V),
@@ -14,13 +16,30 @@ enum PasteHotKeyAction: String, CaseIterable, HotKeyAction {
         name: "V"
     )
 
+    static let defaultTogglePasteStackCombo = KeyCombo(
+        code: UInt32(kVK_ANSI_C),
+        modifiers: UInt32(shiftKey | cmdKey),
+        name: "C"
+    )
+
+    static let defaultPasteNextFromStackCombo = KeyCombo(
+        code: UInt32(kVK_ANSI_V),
+        modifiers: UInt32(optionKey | shiftKey | cmdKey),
+        name: "V"
+    )
+
     static let storageKey = "modaPaste.shortcuts"
+    static let migrationWave3BKey = "modaPaste.shortcuts.migratedWave3B"
     static let signature: OSType = 0x4D50_5354
 
     var title: String {
         switch self {
         case .togglePanel:
             tr("打开剪贴板历史", "Open clipboard history")
+        case .togglePasteStack:
+            tr("开关粘贴栈", "Toggle Paste Stack")
+        case .pasteNextFromStack:
+            tr("从粘贴栈粘贴下一项", "Paste next from stack")
         }
     }
 
@@ -28,6 +47,10 @@ enum PasteHotKeyAction: String, CaseIterable, HotKeyAction {
         switch self {
         case .togglePanel:
             Self.defaultTogglePanelCombo
+        case .togglePasteStack:
+            Self.defaultTogglePasteStackCombo
+        case .pasteNextFromStack:
+            Self.defaultPasteNextFromStackCombo
         }
     }
 
@@ -41,7 +64,17 @@ enum PasteHotKeyAction: String, CaseIterable, HotKeyAction {
             storageKey: storageKey,
             signature: signature,
             locale: .shared,
-            backend: backend
+            backend: backend,
+            migrateLoaded: { bindings, store in
+                guard !store.bool(forKey: migrationWave3BKey) else { return }
+                store.set(true, forKey: migrationWave3BKey)
+                let used = Set(bindings.values)
+                for action in [PasteHotKeyAction.togglePasteStack, .pasteNextFromStack] {
+                    if bindings[action] == nil, let combo = action.defaultCombo, !used.contains(combo) {
+                        bindings[action] = combo
+                    }
+                }
+            }
         )
     }
 }
@@ -214,6 +247,11 @@ enum PasteKeyAction: Equatable, Sendable {
     case copySelectedOnly
     case togglePinSelected
     case deleteSelected
+    case toggleQuickLook
+    case dismissQuickLook
+    case transformSelected(ClipboardTransformKind)
+    case enqueuePasteStackSelected
+    case pasteNextFromStack
     case cycleFilter(forward: Bool)
     case clearQuery
     case closePanel
@@ -242,7 +280,8 @@ enum PasteKeyCommandResolver {
         hasQuery: Bool,
         itemCount: Int,
         selectedIndex: Int?,
-        searchFieldHasTextSelection: Bool = false
+        searchFieldHasTextSelection: Bool = false,
+        isQuickLookPresented: Bool = false
     ) -> PasteKeyAction? {
         if hasMarkedText {
             return nil
@@ -251,7 +290,35 @@ enum PasteKeyCommandResolver {
         let modifiers = rawModifiers.intersection(relevantModifierMask)
 
         if keyCode == UInt16(kVK_Escape), modifiers.isDisjoint(with: [.command, .option, .control]) {
+            if isQuickLookPresented {
+                return .dismissQuickLook
+            }
             return hasQuery ? .clearQuery : .closePanel
+        }
+
+        if keyCode == UInt16(kVK_Space), modifiers.isEmpty {
+            return isQuickLookPresented ? .dismissQuickLook : nil
+        }
+
+        if modifiers == [.command], keyCode == UInt16(kVK_ANSI_Y) {
+            if isQuickLookPresented {
+                return .dismissQuickLook
+            }
+            return itemCount > 0 ? .toggleQuickLook : nil
+        }
+
+        if modifiers == [.command, .shift] {
+            switch keyCode {
+            case UInt16(kVK_ANSI_J): return itemCount > 0 ? .transformSelected(.formatJSON) : nil
+            case UInt16(kVK_ANSI_A): return itemCount > 0 ? .transformSelected(.stripANSI) : nil
+            case UInt16(kVK_ANSI_R): return itemCount > 0 ? .transformSelected(.redactSecrets) : nil
+            case UInt16(kVK_ANSI_C): return itemCount > 0 ? .enqueuePasteStackSelected : nil
+            default: break
+            }
+        }
+
+        if modifiers == [.option, .shift, .command], keyCode == UInt16(kVK_ANSI_V) {
+            return .pasteNextFromStack
         }
 
         if keyCode == UInt16(kVK_Tab) {
@@ -451,6 +518,20 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
             let value = String(head.map { $0.isWhitespace ? " " : $0 })
                 .trimmingCharacters(in: .whitespaces)
             return value.isEmpty ? tr("空白内容", "Blank content") : value
+        }
+    }
+
+    var listDisplayTitle: String {
+        switch kind {
+        case .image:
+            if let dimensions = dimensionsLabel {
+                return "\(title) · \(dimensions)"
+            }
+            return title
+        case .color:
+            return colorHex ?? preview
+        case .file, .link, .text:
+            return preview
         }
     }
 

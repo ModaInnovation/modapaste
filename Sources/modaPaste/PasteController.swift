@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import Combine
 import ModaAppCore
 import ModaDesign
 import ModaDiagnostics
@@ -150,6 +151,7 @@ struct ToastNotificationPayload: Equatable {
 @MainActor
 final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     let library: ClipboardLibrary
+    let pasteStack = PasteStack()
     let hotKeys: HotKeyCenter<PasteHotKeyAction>
     let loginItem = LoginItemController()
     let diagnostics: DiagnosticCenter
@@ -158,9 +160,12 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     @Published var query = ""
     @Published var filter: PasteFilter = .all
     @Published var selectedID: UUID?
+    @Published private(set) var quickLookItemID: UUID?
     @Published var settingsPage: SettingsPage = .clipboard
     @Published var permissionBannerDismissed = false
     @Published private(set) var pasteAccess: Bool
+
+    var isQuickLookPresented: Bool { quickLookItemID != nil }
     @Published var panelPlacement: PanelPlacementPreference {
         didSet {
             defaults.set(panelPlacement.rawValue, forKey: PanelPlacementPreference.storageKey)
@@ -212,6 +217,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     private var lastExternalApp: NSRunningApplication?
     private var lastExternalAppAttribution: AppAttribution?
     private var pendingAutoPasteTask: Task<Void, Never>?
+    private var pasteStackCancellable: AnyCancellable?
     private var lastInvocationSource: PanelInvocationSource = .hotkey
 
     init(
@@ -279,6 +285,17 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             }
         }
         configureDiagnostics()
+        self.library.onItemCaptured = { [weak self] item in
+            self?.handleCapturedItemForPasteStack(item)
+        }
+        self.library.onSystemSuspend = { [weak self] in
+            self?.handleSystemSuspend()
+        }
+        pasteStackCancellable = pasteStack.$items
+            .combineLatest(pasteStack.$isActive)
+            .sink { [weak self] items, active in
+                self?.updateStatusItemStackBadge(count: items.count, isActive: active)
+            }
     }
 
     func diagnosticContributor() -> PasteDiagnosticContributor {
@@ -315,9 +332,14 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         UpdateCenter.shared.onEvent = diagnostics.updateEventHandler()
         UpdateCenter.shared.start()
         hotKeys.perform = { [weak self] action in
+            guard let self else { return }
             switch action {
             case .togglePanel:
-                self?.togglePanel(source: .hotkey)
+                self.togglePanel(source: .hotkey)
+            case .togglePasteStack:
+                self.handleTogglePasteStackHotKey()
+            case .pasteNextFromStack:
+                self.pasteNextFromStack()
             }
         }
         hotKeys.start()
@@ -374,6 +396,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         pendingAutoPasteTask?.cancel()
+        pasteStack.reset()
+        dismissQuickLook()
         library.stop()
         library.cleanupSessionStorage()
         hotKeys.stop()
@@ -436,6 +460,19 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         add(tr("打开剪贴板", "Open clipboard"), "clipboard", #selector(showPanelFromMenu))
         menu.addItem(.separator())
 
+        if pasteStack.isActive || !pasteStack.isEmpty {
+            if !pasteStack.isEmpty {
+                add(tr("从粘贴栈粘贴下一项（剩余 \(pasteStack.count)）", "Paste next from stack (\(pasteStack.count) left)"),
+                    "square.stack.3d.up", #selector(pasteNextFromStackAction))
+                add(tr("跳过下一项", "Skip next in stack"), "forward.end", #selector(skipNextInStackAction))
+                add(tr("清空粘贴栈", "Clear Paste Stack"), "trash", #selector(clearPasteStackAction))
+            }
+            add(tr("退出粘贴栈", "Cancel Paste Stack"), "xmark.circle", #selector(cancelPasteStackAction))
+        } else {
+            add(tr("开启粘贴栈", "Start Paste Stack"), "square.stack.3d.up", #selector(startPasteStackAction))
+        }
+        menu.addItem(.separator())
+
         if library.isPaused {
             let resumeTitle: String
             if let minutes = library.remainingPauseMinutes() {
@@ -489,6 +526,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         refreshPasteAccess()
         query = ""
         filter = .all
+        quickLookItemID = nil
         selectedID = currentMatches().first?.id
         searchFocusRequestTick &+= 1
         position(panel, source: source)
@@ -519,6 +557,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func closePanel() {
+        dismissQuickLook()
         panel?.dismiss()
     }
 
@@ -575,7 +614,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             hasQuery: !query.isEmpty,
             itemCount: results.count,
             selectedIndex: currentIndex,
-            searchFieldHasTextSelection: searchFieldHasTextSelection
+            searchFieldHasTextSelection: searchFieldHasTextSelection,
+            isQuickLookPresented: isQuickLookPresented
         ) else {
             return false
         }
@@ -592,6 +632,9 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         case .moveSelection(let nextIndex):
             guard results.indices.contains(nextIndex) else { return false }
             selectedID = results[nextIndex].id
+            if isQuickLookPresented {
+                quickLookItemID = results[nextIndex].id
+            }
             lastKeyboardNavigationTick &+= 1
         case .pasteSelected(let plainTextOnly):
             guard let item = selectedItem(in: results) else { return false }
@@ -608,6 +651,20 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         case .deleteSelected:
             guard let item = selectedItem(in: results) else { return false }
             delete(item)
+        case .toggleQuickLook:
+            guard let item = selectedItem(in: results) else { return false }
+            toggleQuickLook(for: item)
+        case .dismissQuickLook:
+            dismissQuickLook()
+        case .transformSelected(let transform):
+            guard let item = selectedItem(in: results) else { return false }
+            dismissQuickLook()
+            pasteTransformed(item, transform: transform)
+        case .enqueuePasteStackSelected:
+            guard let item = selectedItem(in: results) else { return false }
+            enqueueToPasteStack(item)
+        case .pasteNextFromStack:
+            pasteNextFromStack()
         case .cycleFilter(let forward):
             filter = filter.cycled(forward: forward)
             selectedID = currentMatches().first?.id
@@ -636,9 +693,121 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             return
         }
         let index = currentMatches().firstIndex { $0.id == item.id }
+        if quickLookItemID == item.id {
+            dismissQuickLook()
+        }
         library.remove(item)
         revealSelection(fallbackIndex: index)
     }
+
+    func toggleQuickLook(for item: PasteItem) {
+        if quickLookItemID == item.id {
+            dismissQuickLook()
+        } else {
+            selectedID = item.id
+            quickLookItemID = item.id
+        }
+    }
+
+    func dismissQuickLook() {
+        guard quickLookItemID != nil else { return }
+        quickLookItemID = nil
+        searchFocusRequestTick &+= 1
+    }
+
+    func handleSystemSuspend() {
+        pasteStack.reset()
+        dismissQuickLook()
+    }
+
+    func handleCapturedItemForPasteStack(_ item: PasteItem) {
+        guard pasteStack.enqueueCapturedIfActive(item, filterSensitiveContent: library.filterSensitiveContent,
+                                                 ignoreSecrets: library.ignoreSecrets, customIgnoredBundleIDs: Set(library.ignoredBundleIDs)) else { return }
+        showBriefToast("square.stack.3d.up.fill", tr("已加入粘贴栈（\(pasteStack.count) 项）", "Added to Paste Stack (\(pasteStack.count))"), tone: .info)
+    }
+
+    func handleTogglePasteStackHotKey() {
+        if panel?.isVisible == true, let item = selectedItem(in: currentMatches()) {
+            enqueueToPasteStack(item); return
+        }
+        if pasteStack.isActive {
+            pasteStack.cancel()
+            showBriefToast("xmark.circle", tr("已关闭并清空粘贴栈", "Paste Stack cleared"), tone: .info)
+        } else {
+            pasteStack.activate()
+            showBriefToast("square.stack.3d.up.fill", tr("粘贴栈已开启 · 复制内容将自动入队", "Paste Stack active · Copies will queue"), tone: .info, duration: 1.6)
+        }
+    }
+
+    func enqueueToPasteStack(_ item: PasteItem) {
+        if pasteStack.enqueue(item, filterSensitiveContent: library.filterSensitiveContent,
+                              ignoreSecrets: library.ignoreSecrets, customIgnoredBundleIDs: Set(library.ignoredBundleIDs)) {
+            showBriefToast("square.stack.3d.up.fill", tr("已加入粘贴栈（\(pasteStack.count) 项）", "Added to Paste Stack (\(pasteStack.count))"), tone: .success)
+        } else {
+            showWarningToast(tr("隐私或敏感内容无法加入粘贴栈", "Sensitive or excluded items cannot be added to Paste Stack"))
+        }
+    }
+
+    func pasteNextFromStack() {
+        executePasteNextFromStack(targetPID: targetApp?.processIdentifier, activateTarget: { [weak targetApp] in targetApp?.activate(options: []) ?? false })
+    }
+
+    func executePasteNextFromStack(targetPID: pid_t?, activateTarget: @escaping () -> Bool) {
+        guard let item = pasteStack.dequeueNext() else {
+            showBriefToast("square.stack.3d.up", tr("粘贴栈为空", "Paste Stack is empty"), tone: .info); return
+        }
+        executePaste(item, targetPID: targetPID, activateTarget: activateTarget)
+    }
+
+    func pasteTransformed(_ item: PasteItem, transform: ClipboardTransformKind) {
+        executeTransformedPaste(item, transform: transform, targetPID: targetApp?.processIdentifier, activateTarget: { [weak targetApp] in targetApp?.activate(options: []) ?? false })
+    }
+
+    func executeTransformedPaste(_ item: PasteItem, transform: ClipboardTransformKind, targetPID: pid_t?, activateTarget: @escaping () -> Bool) {
+        switch ClipboardTransforms.apply(transform, to: item) {
+        case .failure(.invalidJSON):
+            showWarningToast(tr("不是有效的 JSON，未修改剪贴板", "Invalid JSON — clipboard unchanged"))
+        case .failure(.unsupportedItemKind):
+            showWarningToast(tr("当前记录类型不支持此转换", "This transform is only available for text items."))
+        case .success(let outcome):
+            guard library.writeRawString(outcome.text) else { showCopyFailedToast(); return }
+            closePanel()
+            let msg: String = switch transform {
+            case .formatJSON: tr("已格式化 JSON 并复制 · 按 ⌘V 粘贴", "Formatted JSON copied · Press ⌘V to paste")
+            case .stripANSI: tr("已去除 ANSI 转义并复制 · 按 ⌘V 粘贴", "Stripped ANSI copied · Press ⌘V to paste")
+            case .redactSecrets:
+                outcome.detailCount > 0
+                    ? tr("已脱敏 \(outcome.detailCount) 处敏感内容并复制 · 按 ⌘V 粘贴", "Redacted \(outcome.detailCount) secret(s) & copied · Press ⌘V to paste")
+                    : tr("未检测到敏感内容，已复制 · 按 ⌘V 粘贴", "No secrets found; copied · Press ⌘V to paste")
+            }
+            deliverPreparedClipboard(kind: .text, targetPID: targetPID, activateTarget: activateTarget, manualToastMessage: msg)
+        }
+    }
+
+    private func showBriefToast(_ symbol: String, _ message: String, tone: ModaBannerTone, duration: TimeInterval = 1.2) {
+        toastPresenter(ToastNotificationPayload(symbol: symbol, message: message, tone: tone, actionTitle: nil, duration: duration), nil)
+    }
+
+    private func updateStatusItemStackBadge(count: Int, isActive: Bool) {
+        guard let button = status?.button else { return }
+        if count > 0 {
+            button.title = " \(count)"
+            button.imagePosition = .imageLeading
+            button.toolTip = tr("modaPaste · 粘贴栈 \(count) 项", "modaPaste · Paste Stack (\(count))")
+        } else {
+            button.title = ""
+            button.imagePosition = .imageOnly
+            button.toolTip = isActive
+                ? tr("modaPaste · 粘贴栈等待中", "modaPaste · Paste Stack active")
+                : "modaPaste"
+        }
+    }
+
+    @objc private func startPasteStackAction() { pasteStack.activate() }
+    @objc private func cancelPasteStackAction() { pasteStack.cancel() }
+    @objc private func clearPasteStackAction() { pasteStack.clear() }
+    @objc private func skipNextInStackAction() { _ = pasteStack.skipNext() }
+    @objc private func pasteNextFromStackAction() { pasteNextFromStack() }
 
     /// 选中项仍在列表中时保持选中，否则选中原位置的相邻项，并滚动到可见处。
     private func revealSelection(fallbackIndex: Int?) {
@@ -916,8 +1085,21 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             showCopyFailedToast()
             return
         }
+        deliverPreparedClipboard(kind: item.kind, targetPID: targetPID, activateTarget: activateTarget)
+    }
+
+    private func deliverPreparedClipboard(
+        kind: ClipboardKind,
+        targetPID: pid_t?,
+        activateTarget: @escaping () -> Bool,
+        manualToastMessage: String? = nil
+    ) {
         guard let targetPID else {
-            showCopiedManualPasteToast()
+            if let manualToastMessage {
+                toastPresenter(ToastNotificationPayload(symbol: "doc.on.clipboard", message: manualToastMessage, tone: .info, actionTitle: nil, duration: 1.6), nil)
+            } else {
+                showCopiedManualPasteToast()
+            }
             return
         }
         refreshPasteAccess()
@@ -925,12 +1107,12 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             diagnostics.warning(
                 category: "paste",
                 event: "auto_paste_permission_denied",
-                fields: ["kind": item.kind.rawValue]
+                fields: ["kind": kind.rawValue]
             )
             toastPresenter(
                 ToastNotificationPayload(
                     symbol: "doc.on.clipboard",
-                    message: tr("已复制到剪贴板 · 按 ⌘V 粘贴", "Copied to clipboard · Press ⌘V to paste"),
+                    message: manualToastMessage ?? tr("已复制到剪贴板 · 按 ⌘V 粘贴", "Copied to clipboard · Press ⌘V to paste"),
                     tone: .info,
                     actionTitle: tr("前往授权", "Grant Access"),
                     duration: 3
@@ -947,13 +1129,12 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             diagnostics.warning(
                 category: "paste",
                 event: "auto_paste_activate_failed",
-                fields: ["kind": item.kind.rawValue]
+                fields: ["kind": kind.rawValue]
             )
             showCopiedManualPasteToast()
             return
         }
 
-        let kind = item.kind
         pendingAutoPasteTask?.cancel()
         pendingAutoPasteTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1053,12 +1234,15 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
     private func makePanel() -> PastePanel? {
         let panel = PastePanel(contentSize: preferredPanelSize) {
-            PastePanelView(controller: self, library: library, hotKeys: hotKeys)
+            PastePanelView(controller: self, library: library, pasteStack: pasteStack, hotKeys: hotKeys)
                 .appLocale()
                 .modaAppearance()
         }
         panel.keyEventHandler = { [weak self] event in
             self?.handleKeyEvent(event) ?? false
+        }
+        panel.onDismiss = { [weak self] in
+            self?.dismissQuickLook()
         }
         self.panel = panel
         return panel
