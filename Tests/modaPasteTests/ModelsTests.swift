@@ -31,6 +31,14 @@ struct ModelsTests {
 
         #expect(PasteItem(kind: .text, text: "a\r\nb\nc\rd").lineCount == 4)
         #expect(PasteItem(kind: .text, text: String(repeating: " ", count: 400) + "x").preview == "x")
+
+        let multiline = PasteItem(kind: .text, text: String(repeating: "line\n", count: 800))
+        let summary = multiline.summarized()
+        #expect(!summary.hasResidentFullText)
+        #expect(summary.text.count == PasteItem.summaryTextLimit)
+        #expect(summary.charCount == multiline.charCount)
+        #expect(summary.lineCount == multiline.lineCount)
+        #expect(summary.withFullText(multiline.text).text == multiline.text)
     }
 
     @Test("Pinned items stay in the searchable model")

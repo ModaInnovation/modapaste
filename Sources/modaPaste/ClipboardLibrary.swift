@@ -10,8 +10,10 @@ final class ClipboardLibrary: ObservableObject {
     @Published private(set) var items: [PasteItem] = [] {
         didSet {
             libraryVersion &+= 1
+            itemsRevision &+= 1
         }
     }
+    @Published private(set) var itemsRevision: UInt64 = 0
     @Published private(set) var pausedUntil: Date?
     @Published var isPaused: Bool {
         didSet {
@@ -472,23 +474,78 @@ final class ClipboardLibrary: ObservableObject {
                 .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: [], matchedTitle: $0.listDisplayTitle) }
         }
 
-        let exceedsLimit = snapshot.items.count > snapshot.key.fuzzyLimit
+        // Summaries stay resident in the list; search hydrates full text off the UI path.
+        let searchableItems = snapshot.store.hydratingFullText(snapshot.items)
+        let exceedsLimit = searchableItems.count > snapshot.key.fuzzyLimit
             || (snapshot.key.persistsHistory && snapshot.store.itemCount() > snapshot.key.fuzzyLimit)
         if !exceedsLimit {
             return FuzzySearch.search(
-                items: snapshot.items,
+                items: searchableItems,
                 query: trimmed,
                 filter: snapshot.key.filter,
                 maxInMemoryCount: snapshot.key.fuzzyLimit
-            )
+            ).map { match in
+                let summary = snapshot.items.first(where: { $0.id == match.item.id }) ?? match.item.summarized()
+                return PasteSearchMatch(
+                    item: summary,
+                    score: match.score,
+                    highlightRanges: match.highlightRanges,
+                    matchedTitle: match.matchedTitle
+                )
+            }
         }
         if snapshot.key.persistsHistory {
             return snapshot.store.search(query: trimmed, filter: snapshot.key.filter)
                 .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: [], matchedTitle: $0.listDisplayTitle) }
         }
-        return snapshot.items
+        return searchableItems
             .filter { FuzzySearch.matchesFilter($0, filter: snapshot.key.filter) && $0.matches(trimmed) }
-            .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: [], matchedTitle: $0.listDisplayTitle) }
+            .map { item in
+                let summary = snapshot.items.first(where: { $0.id == item.id }) ?? item.summarized()
+                return PasteSearchMatch(item: summary, score: 0, highlightRanges: [], matchedTitle: summary.listDisplayTitle)
+            }
+    }
+
+    func itemWithFullText(_ item: PasteItem) -> PasteItem {
+        if item.hasResidentFullText { return item }
+        if let live = items.first(where: { $0.id == item.id }), live.hasResidentFullText {
+            return live.withFullText(live.text)
+        }
+        if let full = activeStore.loadPlainText(id: item.id) {
+            return item.withFullText(full)
+        }
+        let fallback = storageUsesPersistentStore ? sessionStore : store
+        if fallback !== activeStore, let full = fallback.loadPlainText(id: item.id) {
+            return item.withFullText(full)
+        }
+        return item
+    }
+
+    func itemWithFullTextOffMain(_ item: PasteItem) async -> PasteItem {
+        if item.hasResidentFullText { return item }
+        if let live = items.first(where: { $0.id == item.id }), live.hasResidentFullText {
+            return live
+        }
+        let persistentStore = store
+        let currentSessionStore = sessionStore
+        let usesPersistent = storageUsesPersistentStore
+        let itemID = item.id
+        let loaded = await Task.detached(priority: .userInitiated) { () -> String? in
+            let primary = usesPersistent ? persistentStore : currentSessionStore
+            if let text = primary.loadPlainText(id: itemID) {
+                return text
+            }
+            let fallback = usesPersistent ? currentSessionStore : persistentStore
+            return fallback.loadPlainText(id: itemID)
+        }.value
+        if let loaded {
+            return item.withFullText(loaded)
+        }
+        return item
+    }
+
+    func hydratedItemsForPersistence() -> [PasteItem] {
+        items.map(itemWithFullText)
     }
 
     func togglePin(_ item: PasteItem) {
@@ -607,8 +664,10 @@ final class ClipboardLibrary: ObservableObject {
         let persistentStore = store
         let currentSessionStore = sessionStore
         let usesPersistent = storageUsesPersistentStore
+        let residentText = item.hasResidentFullText ? item.text : nil
+        let itemID = item.id
         return await Task.detached(priority: .userInitiated) {
-            PasteItem.loadPasteBlobs(
+            var payload = PasteItem.loadPasteBlobs(
                 for: item,
                 blobURLResolver: { path in
                     let primary = usesPersistent ? persistentStore : currentSessionStore
@@ -628,6 +687,15 @@ final class ClipboardLibrary: ObservableObject {
                 },
                 plainTextOnly: plainTextOnly
             )
+            if let residentText {
+                payload.plainText = residentText
+            } else {
+                let primary = usesPersistent ? persistentStore : currentSessionStore
+                payload.plainText = primary.loadPlainText(id: itemID)
+                    ?? (usesPersistent ? currentSessionStore : persistentStore).loadPlainText(id: itemID)
+                    ?? item.text
+            }
+            return payload
         }.value
     }
 
@@ -639,11 +707,21 @@ final class ClipboardLibrary: ObservableObject {
 
     @discardableResult
     func commitCopy(_ item: PasteItem, plainTextOnly: Bool = false, payload: PasteBlobPayload) -> Bool {
-        let wrote = item.write(
+        var resolved = item
+        if let plain = payload.plainText, !plain.isEmpty || item.charCount == 0 {
+            resolved = item.withFullText(plain)
+        } else {
+            resolved = itemWithFullText(item)
+        }
+        var resolvedPayload = payload
+        if resolvedPayload.plainText == nil {
+            resolvedPayload.plainText = resolved.text
+        }
+        let wrote = resolved.write(
             to: pasteboard,
             blobURLResolver: resolvedBlobURL(for:),
             plainTextOnly: plainTextOnly,
-            payload: payload
+            payload: resolvedPayload
         )
         guard wrote else { return false }
         syncPasteboardChangeCount()
@@ -818,19 +896,23 @@ final class ClipboardLibrary: ObservableObject {
             updated.colorHex = item.colorHex ?? updated.colorHex
             updated.charCount = item.charCount
             updated.isPinned = updated.isPinned || item.isPinned
-            updated.text = item.text
+            updated.text = item.hasResidentFullText ? item.text : (updated.hasResidentFullText ? updated.text : item.text)
+            updated.charCount = item.charCount
+            updated.storedLineCount = item.storedLineCount ?? updated.storedLineCount
             updated.kind = item.kind
             items[existing] = updated
-            capturedItem = updated
+            capturedItem = updated.hasResidentFullText ? updated : itemWithFullText(updated)
         } else {
             items.append(item)
+            capturedItem = item
         }
 
         if persistsHistory {
             let store = self.store
             let capacity = self.capacity
+            let persistedItem = capturedItem.hasResidentFullText ? capturedItem : itemWithFullText(capturedItem)
             enqueueStoreWork { [weak self] in
-                switch store.upsertVerified(item) {
+                switch store.upsertVerified(persistedItem) {
                 case .success(let stored):
                     Task { @MainActor in
                         self?.applyPersistedItem(stored)
@@ -850,6 +932,9 @@ final class ClipboardLibrary: ObservableObject {
 
         sortItems()
         trim()
+        if !persistsHistory {
+            summarizeResidentItemsIfPersisted()
+        }
         if notifyCapture {
             onItemCaptured?(capturedItem)
         }
@@ -934,7 +1019,9 @@ final class ClipboardLibrary: ObservableObject {
                 merged.append(item)
             }
         }
-        items = merged
+        items = merged.map { item in
+            item.hasResidentFullText ? item.summarized() : item
+        }
         sortItems()
         trim()
         isHistoryLoaded = true
@@ -944,7 +1031,7 @@ final class ClipboardLibrary: ObservableObject {
     private func startPersistenceMigration(toPersistent: Bool) {
         persistenceMigrationID &+= 1
         let migrationID = persistenceMigrationID
-        let snapshotItems = items
+        let snapshotItems = hydratedItemsForPersistence()
         let blobPaths = snapshotItems.flatMap(\.blobPaths)
         let persistentStore = store
         let sessionStore = self.sessionStore
@@ -957,6 +1044,9 @@ final class ClipboardLibrary: ObservableObject {
                 _ = sessionStore.clearAll()
             } else {
                 persistentStore.copyBlobs(relativePaths: blobPaths, to: sessionStore)
+                guard sessionStore.replaceAll(with: snapshotItems) else {
+                    return "Failed to move history into the session store"
+                }
                 _ = persistentStore.clearAll()
             }
             Task { @MainActor in
@@ -972,8 +1062,21 @@ final class ClipboardLibrary: ObservableObject {
 
     private func applyPersistedItem(_ stored: PasteItem) {
         if let index = items.firstIndex(where: { $0.id == stored.id || $0.contentHash == stored.contentHash }) {
-            items[index] = stored
+            var resident = stored.summarized()
+            resident.isPinned = items[index].isPinned || stored.isPinned
+            resident.lastUsedAt = max(items[index].lastUsedAt, stored.lastUsedAt)
+            items[index] = resident
             sortItems()
+        }
+    }
+
+    private func summarizeResidentItemsIfPersisted() {
+        items = items.map { item in
+            guard item.hasResidentFullText, item.text.count > PasteItem.summaryTextLimit else { return item }
+            if persistsHistory || activeStore.loadPlainText(id: item.id) != nil {
+                return item.summarized()
+            }
+            return item
         }
     }
 

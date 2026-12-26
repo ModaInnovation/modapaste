@@ -170,7 +170,10 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             scheduleSearch(immediate: true)
         }
     }
-    @Published private(set) var displayedMatches: [PasteSearchMatch] = []
+    @Published private(set) var displayedMatches: [PasteSearchMatch] = [] {
+        didSet { displayedMatchesRevision &+= 1 }
+    }
+    @Published private(set) var displayedMatchesRevision: UInt64 = 0
     @Published var selectedID: UUID?
     @Published private(set) var quickLookItemID: UUID?
     @Published var settingsPage: SettingsPage = .clipboard
@@ -392,6 +395,9 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         Task { @MainActor [weak self] in
             await self?.library.waitForStartupLoad()
             self?.presentOnboardingIfNeeded()
+        }
+        if !isUnitTesting {
+            _ = makePanel()
         }
         UpdateCenter.shared.onEvent = diagnostics.updateEventHandler()
         UpdateCenter.shared.start()
@@ -854,14 +860,21 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func handleCapturedItemForPasteStack(_ item: PasteItem) {
-        guard pasteStack.enqueueCapturedIfActive(item, filterSensitiveContent: library.filterSensitiveContent,
-                                                 ignoreSecrets: library.ignoreSecrets, customIgnoredBundleIDs: Set(library.ignoredBundleIDs)) else { return }
+        let resolved = library.itemWithFullText(item)
+        guard PasteStack.allowsEnqueue(
+            resolved,
+            filterSensitiveContent: library.filterSensitiveContent,
+            ignoreSecrets: library.ignoreSecrets,
+            customIgnoredBundleIDs: Set(library.ignoredBundleIDs)
+        ) else { return }
+        guard pasteStack.enqueueCapturedIfActive(resolved.summarized(), filterSensitiveContent: library.filterSensitiveContent,
+                                                 ignoreSecrets: false, customIgnoredBundleIDs: Set(library.ignoredBundleIDs)) else { return }
         showBriefToast("square.stack.3d.up.fill", tr("已加入粘贴栈（\(pasteStack.count) 项）", "Added to Paste Stack (\(pasteStack.count))"), tone: .info)
     }
 
     func handleTogglePasteStackHotKey() {
         if panel?.isVisible == true, let item = selectedItem(in: currentMatches()) {
-            enqueueToPasteStack(item); return
+            enqueueToPasteStack(library.itemWithFullText(item)); return
         }
         if pasteStack.isActive {
             pasteStack.cancel()
@@ -873,8 +886,14 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func enqueueToPasteStack(_ item: PasteItem) {
-        if pasteStack.enqueue(item, filterSensitiveContent: library.filterSensitiveContent,
-                              ignoreSecrets: library.ignoreSecrets, customIgnoredBundleIDs: Set(library.ignoredBundleIDs)) {
+        let resolved = library.itemWithFullText(item)
+        if PasteStack.allowsEnqueue(
+            resolved,
+            filterSensitiveContent: library.filterSensitiveContent,
+            ignoreSecrets: library.ignoreSecrets,
+            customIgnoredBundleIDs: Set(library.ignoredBundleIDs)
+        ), pasteStack.enqueue(resolved.summarized(), filterSensitiveContent: library.filterSensitiveContent,
+                              ignoreSecrets: false, customIgnoredBundleIDs: Set(library.ignoredBundleIDs)) {
             showBriefToast("square.stack.3d.up.fill", tr("已加入粘贴栈（\(pasteStack.count) 项）", "Added to Paste Stack (\(pasteStack.count))"), tone: .success)
         } else {
             showWarningToast(tr("隐私或敏感内容无法加入粘贴栈", "Sensitive or excluded items cannot be added to Paste Stack"))
@@ -917,7 +936,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func executeTransformedPaste(_ item: PasteItem, transform: ClipboardTransformKind, targetPID: pid_t?, activateTarget: @escaping () -> Bool) {
-        switch ClipboardTransforms.apply(transform, to: item) {
+        let resolved = library.itemWithFullText(item)
+        switch ClipboardTransforms.apply(transform, to: resolved) {
         case .failure(.invalidJSON):
             showWarningToast(tr("不是有效的 JSON，未修改剪贴板", "Invalid JSON — clipboard unchanged"))
         case .failure(.unsupportedItemKind):

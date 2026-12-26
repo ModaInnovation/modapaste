@@ -19,12 +19,12 @@ struct QuickLookPreviewModel: Equatable, Sendable {
     let itemID: UUID, title: String, kindBadge: String, mode: QuickLookContentMode
     let metricSummary: String, sourceLabel: String, isTruncated: Bool
 
-    static func make(for item: PasteItem) -> QuickLookPreviewModel {
+    static func make(for item: PasteItem, formatJSON: Bool = true) -> QuickLookPreviewModel {
         let source = item.sourceApp ?? tr("未知来源", "Unknown"), truncated = item.isPreviewTruncated
         switch item.kind {
         case .text:
             let metric = tr("\(item.charCount) 字符 · \(item.lineCount) 行", "\(item.charCount) chars · \(item.lineCount) ln")
-            if !truncated, ClipboardTransforms.looksLikeJSON(item.text),
+            if formatJSON, !truncated, ClipboardTransforms.looksLikeJSON(item.text),
                case .success(let formatted) = ClipboardTransforms.prettyPrintJSON(item.text) {
                 return .init(itemID: item.id, title: item.listDisplayTitle, kindBadge: "JSON", mode: .json(formatted: formatted), metricSummary: metric, sourceLabel: source, isTruncated: false)
             }
@@ -49,15 +49,23 @@ struct QuickLookPreviewModel: Equatable, Sendable {
         return store.blobURL(for: path)
     }
 
-    static func loadImage(for item: PasteItem, store: HistoryStore) async -> (loaded: QuickLookLoadedImage?, finishedID: UUID) {
+    static func loadImage(
+        for item: PasteItem,
+        store: HistoryStore,
+        maxPixelSize: Int = ImageDownsampler.panelPreviewMaxPixelSize()
+    ) async -> (loaded: QuickLookLoadedImage?, finishedID: UUID) {
         guard let url = resolveImageURL(for: item, store: store) else { return (nil, item.id) }
-        let loaded = await Task.detached(priority: .userInitiated) { loadImagePreservingColorSpace(from: url) }.value
+        let loaded = await Task.detached(priority: .userInitiated) {
+            loadImagePreservingColorSpace(from: url, maxPixelSize: maxPixelSize)
+        }.value
         return (loaded, item.id)
     }
 
-    static func loadImagePreservingColorSpace(from url: URL) -> QuickLookLoadedImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+    static func loadImagePreservingColorSpace(
+        from url: URL,
+        maxPixelSize: Int = ImageDownsampler.panelPreviewMaxPixelSize()
+    ) -> QuickLookLoadedImage? {
+        guard let cgImage = ImageDownsampler.downsampleCGImage(at: url, maxPixelSize: maxPixelSize) else { return nil }
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
         return QuickLookLoadedImage(cgImage: cgImage, byteSize: size, colorSpaceLabel: formattedColorSpaceName(cgImage.colorSpace))
     }
@@ -87,7 +95,8 @@ struct QuickLookOverlayView: View {
 
     var body: some View {
         let currentKey = modelKey
-        let preview = (cachedModelKey == currentKey ? cachedModel : nil) ?? QuickLookPreviewModel.make(for: item)
+        let preview = (cachedModelKey == currentKey ? cachedModel : nil)
+            ?? QuickLookPreviewModel.make(for: item, formatJSON: false)
         ZStack {
             Color.black.opacity(0.28).ignoresSafeArea().onTapGesture { controller.dismissQuickLook() }
             VStack(spacing: 0) {
@@ -103,7 +112,15 @@ struct QuickLookOverlayView: View {
             .padding(16)
         }
         .task(id: currentKey) {
-            cachedModel = QuickLookPreviewModel.make(for: item)
+            let hydrated = await library.itemWithFullTextOffMain(item)
+            guard !Task.isCancelled else { return }
+            cachedModel = QuickLookPreviewModel.make(for: hydrated, formatJSON: false)
+            cachedModelKey = currentKey
+            let formatted = await Task.detached(priority: .userInitiated) {
+                QuickLookPreviewModel.make(for: hydrated, formatJSON: true)
+            }.value
+            guard !Task.isCancelled else { return }
+            cachedModel = formatted
             cachedModelKey = currentKey
         }
         .task(id: "\(library.persistsHistory)-\(item.id.uuidString)-\(item.imageBlobPath ?? "")") {
