@@ -103,13 +103,19 @@ final class ClipboardLibrary: ObservableObject {
     private static let screenIsLockedNotification = Notification.Name("com.apple.screenIsLocked")
     private static let screenIsUnlockedNotification = Notification.Name("com.apple.screenIsUnlocked")
 
-    private struct SearchCacheKey: Equatable {
+    private struct SearchCacheKey: Equatable, Sendable {
         let query: String
         let filter: PasteFilter
         let version: Int
         let persistsHistory: Bool
         let fuzzyLimit: Int
         let language: ModaLanguage
+    }
+
+    private struct SearchSnapshot: Sendable {
+        let key: SearchCacheKey
+        let items: [PasteItem]
+        let store: HistoryStore
     }
 
     let store: HistoryStore
@@ -156,6 +162,9 @@ final class ClipboardLibrary: ObservableObject {
     private(set) var mutationGeneration: UInt64 = 0
     private var cachedSearchKey: SearchCacheKey?
     private var cachedSearchMatches: [PasteSearchMatch] = []
+    private var latestOffMainSearchID: UInt64 = 0
+    /// Number of uncached search computations. Cache hits do not increment this.
+    private(set) var searchComputeCount = 0
 
     init(
         defaults: UserDefaults = .standard,
@@ -374,13 +383,36 @@ final class ClipboardLibrary: ObservableObject {
     }
 
     func searchMatches(query: String, filter: PasteFilter) -> [PasteSearchMatch] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            return items
-                .filter { FuzzySearch.matchesFilter($0, filter: filter) }
-                .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: [], matchedTitle: $0.listDisplayTitle) }
+        let snapshot = makeSearchSnapshot(query: query, filter: filter)
+        if cachedSearchKey == snapshot.key {
+            return cachedSearchMatches
         }
+        searchComputeCount += 1
+        let results = Self.computeSearchMatches(snapshot)
+        storeSearchCache(key: snapshot.key, results: results)
+        return results
+    }
 
+    /// Runs fuzzy / SQL fallback search off the main actor and caches the result.
+    func searchMatchesOffMain(query: String, filter: PasteFilter) async -> [PasteSearchMatch] {
+        let snapshot = makeSearchSnapshot(query: query, filter: filter)
+        if cachedSearchKey == snapshot.key {
+            return cachedSearchMatches
+        }
+        searchComputeCount += 1
+        latestOffMainSearchID &+= 1
+        let requestID = latestOffMainSearchID
+        let results = await Task.detached(priority: .userInitiated) {
+            Self.computeSearchMatches(snapshot)
+        }.value
+        if requestID == latestOffMainSearchID {
+            storeSearchCache(key: snapshot.key, results: results)
+        }
+        return results
+    }
+
+    private func makeSearchSnapshot(query: String, filter: PasteFilter) -> SearchSnapshot {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = SearchCacheKey(
             query: trimmed,
             filter: filter,
@@ -389,31 +421,39 @@ final class ClipboardLibrary: ObservableObject {
             fuzzyLimit: fuzzySearchLimit,
             language: ModaLocale.shared.language
         )
-        if cachedSearchKey == key {
-            return cachedSearchMatches
-        }
+        return SearchSnapshot(key: key, items: items, store: activeStore)
+    }
 
-        let exceedsLimit = items.count > fuzzySearchLimit
-            || (persistsHistory && store.itemCount() > fuzzySearchLimit)
-        let results: [PasteSearchMatch]
-        if !exceedsLimit {
-            results = FuzzySearch.search(
-                items: items,
-                query: trimmed,
-                filter: filter,
-                maxInMemoryCount: fuzzySearchLimit
-            )
-        } else if persistsHistory {
-            results = store.search(query: trimmed, filter: filter)
-                .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: [], matchedTitle: $0.listDisplayTitle) }
-        } else {
-            results = items
-                .filter { FuzzySearch.matchesFilter($0, filter: filter) && $0.matches(trimmed) }
-                .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: [], matchedTitle: $0.listDisplayTitle) }
-        }
+    private func storeSearchCache(key: SearchCacheKey, results: [PasteSearchMatch]) {
         cachedSearchKey = key
         cachedSearchMatches = results
-        return results
+    }
+
+    nonisolated private static func computeSearchMatches(_ snapshot: SearchSnapshot) -> [PasteSearchMatch] {
+        let trimmed = snapshot.key.query
+        if trimmed.isEmpty {
+            return snapshot.items
+                .filter { FuzzySearch.matchesFilter($0, filter: snapshot.key.filter) }
+                .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: [], matchedTitle: $0.listDisplayTitle) }
+        }
+
+        let exceedsLimit = snapshot.items.count > snapshot.key.fuzzyLimit
+            || (snapshot.key.persistsHistory && snapshot.store.itemCount() > snapshot.key.fuzzyLimit)
+        if !exceedsLimit {
+            return FuzzySearch.search(
+                items: snapshot.items,
+                query: trimmed,
+                filter: snapshot.key.filter,
+                maxInMemoryCount: snapshot.key.fuzzyLimit
+            )
+        }
+        if snapshot.key.persistsHistory {
+            return snapshot.store.search(query: trimmed, filter: snapshot.key.filter)
+                .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: [], matchedTitle: $0.listDisplayTitle) }
+        }
+        return snapshot.items
+            .filter { FuzzySearch.matchesFilter($0, filter: snapshot.key.filter) && $0.matches(trimmed) }
+            .map { PasteSearchMatch(item: $0, score: 0, highlightRanges: [], matchedTitle: $0.listDisplayTitle) }
     }
 
     func togglePin(_ item: PasteItem) {

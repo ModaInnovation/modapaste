@@ -294,7 +294,7 @@ struct Wave3BFeaturesTests {
 
     @MainActor
     @Test("Quick Look key handling, preview models, P3 color-space preservation, and ModaKit 0.6.0 compatibility")
-    func quickLookAndModaKit060() throws {
+    func quickLookAndModaKit060() async throws {
         // Key resolution
         #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_ANSI_Y), modifiers: [.command], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0) == .toggleQuickLook)
         #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_Space), modifiers: [], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0, isQuickLookPresented: false) == nil)
@@ -336,7 +336,9 @@ struct Wave3BFeaturesTests {
         let i2 = PasteItem(kind: .text, text: "alpha two", createdAt: Date(timeIntervalSince1970: 10))
         library.add(i1); library.add(i2)
         let controller = PasteController(library: library, hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: NoopHotKeyBackend()), defaults: defaults, postEventPreflight: { false }, toastPresenter: { _, _ in })
-        controller.query = "alpha"; controller.selectedID = i1.id
+        controller.query = "alpha"
+        await controller.waitForPendingSearch()
+        controller.selectedID = i1.id
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_ANSI_Y), modifiers: [.command], hasMarkedText: false))
         #expect(controller.quickLookItemID == i1.id)
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_DownArrow), modifiers: [], hasMarkedText: false))
@@ -344,6 +346,7 @@ struct Wave3BFeaturesTests {
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Escape), modifiers: [], hasMarkedText: false))
         #expect(controller.quickLookItemID == nil && controller.query == "alpha")
         controller.toggleQuickLook(for: i2); controller.delete(i2)
+        await controller.waitForPendingSearch()
         #expect(!controller.isQuickLookPresented)
 
         // ModaKit 0.6.0 API presence check
@@ -622,5 +625,127 @@ struct Wave3BFeaturesTests {
         let elapsed = ProcessInfo.processInfo.systemUptime - start
         #expect(miss.isEmpty)
         #expect(elapsed < 0.5)
+    }
+
+    @MainActor
+    @Test("Empty query results are cached by libraryVersion and filter")
+    func emptyQueryCacheHit() throws {
+        let suite = "modaPaste.tests.w3b.emptycache.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let (store, dir) = try makeStore("emptycache")
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store)
+        library.add(PasteItem(kind: .text, text: "alpha note"))
+        library.add(PasteItem(kind: .link, text: "https://example.com"))
+
+        let first = library.searchMatches(query: "   ", filter: .all)
+        let afterFirst = library.searchComputeCount
+        let second = library.searchMatches(query: "", filter: .all)
+        #expect(library.searchComputeCount == afterFirst)
+        #expect(second.map(\.item.id) == first.map(\.item.id))
+        #expect(second.map(\.matchedTitle) == first.map(\.matchedTitle))
+
+        _ = library.searchMatches(query: "", filter: .links)
+        #expect(library.searchComputeCount == afterFirst + 1)
+        _ = library.searchMatches(query: "", filter: .links)
+        #expect(library.searchComputeCount == afterFirst + 1)
+    }
+
+    @MainActor
+    @Test("Search debounce delays typing, clear and filter apply immediately, stale generations are dropped")
+    func searchDebounceGenerationAndImmediateClear() async throws {
+        let suite = "modaPaste.tests.w3b.debounce.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let (store, dir) = try makeStore("debounce")
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store)
+        let alpha = PasteItem(kind: .text, text: "Alpha note")
+        let beta = PasteItem(kind: .text, text: "Beta note")
+        library.add(alpha)
+        library.add(beta)
+
+        let controller = PasteController(
+            library: library,
+            hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: NoopHotKeyBackend()),
+            defaults: defaults,
+            postEventPreflight: { false },
+            toastPresenter: { _, _ in }
+        )
+        controller.searchDebounceNanoseconds = 120_000_000
+        await controller.waitForPendingSearch()
+        let unfilteredIDs = controller.displayedMatches.map(\.item.id)
+        #expect(unfilteredIDs.count == 2)
+
+        controller.query = "Alpha"
+        #expect(controller.displayedMatches.map(\.item.id) == unfilteredIDs)
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(controller.displayedMatches.map(\.item.id) == unfilteredIDs)
+        await controller.waitForPendingSearch()
+        #expect(controller.displayedMatches.map(\.item.id) == [alpha.id])
+        #expect(controller.selectedID == alpha.id)
+        #expect(controller.displayedMatches.first?.matchedTitle == alpha.listDisplayTitle)
+
+        controller.query = "zzzz-no-hit"
+        controller.query = "Beta"
+        await controller.waitForPendingSearch()
+        #expect(controller.displayedMatches.map(\.item.id) == [beta.id])
+        #expect(controller.selectedID == beta.id)
+        #expect(!controller.displayedMatches.contains(where: { $0.item.id == alpha.id }))
+
+        let clearStarted = ProcessInfo.processInfo.systemUptime
+        controller.query = ""
+        await controller.waitForPendingSearch()
+        let clearElapsed = ProcessInfo.processInfo.systemUptime - clearStarted
+        #expect(clearElapsed < 0.08)
+        #expect(Set(controller.displayedMatches.map(\.item.id)) == Set([alpha.id, beta.id]))
+
+        controller.query = "Alpha"
+        await controller.waitForPendingSearch()
+        let filterStarted = ProcessInfo.processInfo.systemUptime
+        controller.filter = .text
+        await controller.waitForPendingSearch()
+        #expect(ProcessInfo.processInfo.systemUptime - filterStarted < 0.08)
+        #expect(controller.displayedMatches.map(\.item.id) == [alpha.id])
+    }
+
+    @MainActor
+    @Test("500-item miss search does not block the main actor")
+    func backgroundMissSearchDoesNotBlockMainActor() async throws {
+        let suite = "modaPaste.tests.w3b.bgsearch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let (store, dir) = try makeStore("bgsearch")
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+
+        let library = ClipboardLibrary(defaults: defaults, store: store)
+        library.capacity = 500
+        let body = String(repeating: "lorem ipsum dolor sit amet ", count: 120)
+        for index in 0..<500 {
+            library.add(PasteItem(kind: .text, text: "\(index) \(body)", isPinned: true))
+        }
+
+        let controller = PasteController(
+            library: library,
+            hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: NoopHotKeyBackend()),
+            defaults: defaults,
+            postEventPreflight: { false },
+            toastPresenter: { _, _ in }
+        )
+        controller.searchDebounceNanoseconds = 0
+        await controller.waitForPendingSearch()
+
+        let started = ProcessInfo.processInfo.systemUptime
+        controller.query = "zzzzqqqxxx"
+        let assignElapsed = ProcessInfo.processInfo.systemUptime - started
+        #expect(assignElapsed < 0.05)
+
+        let mainActorStarted = ProcessInfo.processInfo.systemUptime
+        #expect(controller.displayedMatches.count == 500)
+        #expect(ProcessInfo.processInfo.systemUptime - mainActorStarted < 0.02)
+
+        await controller.waitForPendingSearch()
+        #expect(controller.displayedMatches.isEmpty)
+        #expect(controller.currentMatches().isEmpty)
     }
 }

@@ -175,7 +175,7 @@ struct HUDKeyboardAndFlowTests {
 
     @MainActor
     @Test("Controller keyboard commands cycle filters, pin, delete, and run two-stage Escape")
-    func controllerExecutesKeyboardCommands() throws {
+    func controllerExecutesKeyboardCommands() async throws {
         let suite = "modaPaste.tests.kb.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -204,6 +204,7 @@ struct HUDKeyboardAndFlowTests {
             toastPresenter: { _, _ in }
         )
         controller.selectedID = third.id
+        await controller.waitForPendingSearch()
 
         // Move down -> second
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_DownArrow), modifiers: [], hasMarkedText: false))
@@ -211,6 +212,7 @@ struct HUDKeyboardAndFlowTests {
 
         // Pin second via ⌘P -> stays selected and moves to top
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_ANSI_P), modifiers: [.command], hasMarkedText: false))
+        await controller.waitForPendingSearch()
         #expect(controller.selectedID == second.id)
         #expect(controller.currentMatches().first?.id == second.id)
         #expect(controller.currentMatches().first?.isPinned == true)
@@ -219,6 +221,7 @@ struct HUDKeyboardAndFlowTests {
         var seen: [PasteFilter] = [controller.filter]
         for _ in 0..<PasteFilter.allCases.count {
             #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Tab), modifiers: [], hasMarkedText: false))
+            await controller.waitForPendingSearch()
             seen.append(controller.filter)
         }
         #expect(seen.contains(.files))
@@ -227,8 +230,10 @@ struct HUDKeyboardAndFlowTests {
 
         // Two-stage Esc: clears query first, then handles closePanel
         controller.query = "Alpha"
+        await controller.waitForPendingSearch()
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Escape), modifiers: [], hasMarkedText: false))
         #expect(controller.query == "")
+        await controller.waitForPendingSearch()
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Escape), modifiers: [], hasMarkedText: false))
 
         // ⌘⌫ keeps a pinned item; once unpinned it is deleted and the next item is selected
@@ -236,7 +241,9 @@ struct HUDKeyboardAndFlowTests {
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Delete), modifiers: [.command], hasMarkedText: false))
         #expect(controller.currentMatches().count == 3)
         controller.togglePin(second)
+        await controller.waitForPendingSearch()
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Delete), modifiers: [.command], hasMarkedText: false))
+        await controller.waitForPendingSearch()
         #expect(controller.currentMatches().count == 2)
         #expect(controller.selectedID == first.id)
 
@@ -401,7 +408,7 @@ struct HUDKeyboardAndFlowTests {
 
     @MainActor
     @Test("Delete and unpin select the neighbour, and key repeat never deletes again")
-    func selectionAfterDeleteAndUnpin() throws {
+    func selectionAfterDeleteAndUnpin() async throws {
         let suite = "modaPaste.tests.selection.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -422,19 +429,25 @@ struct HUDKeyboardAndFlowTests {
             toastPresenter: { _, _ in }
         )
 
+        await controller.waitForPendingSearch()
         controller.filter = .pinned
+        await controller.waitForPendingSearch()
         controller.selectedID = items[1].id
         let tick = controller.lastKeyboardNavigationTick
         controller.togglePin(items[1])
+        await controller.waitForPendingSearch()
         #expect(controller.selectedID == items[2].id)
         #expect(controller.lastKeyboardNavigationTick != tick)
 
         controller.filter = .all
+        await controller.waitForPendingSearch()
         controller.selectedID = items[3].id
         controller.delete(items[3])
+        await controller.waitForPendingSearch()
         #expect(controller.selectedID == items[4].id)
         // 删除其他行不改变当前选中项。
         controller.delete(items[1])
+        await controller.waitForPendingSearch()
         #expect(controller.selectedID == items[4].id)
         // 置顶记录要先取消置顶才能删除。
         controller.delete(items[0])
