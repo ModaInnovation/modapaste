@@ -15,6 +15,13 @@ extension AppAttribution {
     }
 }
 
+/// Lightweight pasteboard data access so tests can stub TIFF/PNG reads without AppKit synthesis.
+protocol PasteboardTypedDataReading {
+    func data(forType dataType: NSPasteboard.PasteboardType) -> Data?
+}
+
+extension NSPasteboard: PasteboardTypedDataReading {}
+
 struct CapturedPasteboardPayload: Sendable {
     enum Content: Sendable {
         case files([String])
@@ -81,8 +88,10 @@ enum PasteboardReader {
         customIgnoredBundleIDs: Set<String>,
         frontmostApp: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
         attributedApp: AppAttribution? = nil,
-        capturedAt: Date = .now
+        capturedAt: Date = .now,
+        dataSource: PasteboardTypedDataReading? = nil
     ) -> CapturedPasteboardPayload? {
+        let dataSource = dataSource ?? pasteboard
         let effectiveFrontmostBundleID: String? = (attributedApp != nil) ? attributedApp?.bundleID : frontmostApp?.bundleIdentifier
         let sourceBundleID = PrivacyPolicy.resolveSourceBundleID(
             pasteboard: pasteboard,
@@ -102,43 +111,68 @@ enum PasteboardReader {
         }
 
         let fileURLs = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
-        let pngData = pasteboard.data(forType: .png).flatMap { $0.isEmpty ? nil : $0 }
+        let pngData = dataSource.data(forType: .png).flatMap { $0.isEmpty ? nil : $0 }
+        let usablePNG = usablePNGData(pngData)
 
         // Priority 1: Finder file URLs (unless a single non-Finder temp/image URL accompanies PNG data).
         if let fileURLs, !fileURLs.isEmpty {
             let paths = fileURLs.map(\.path)
             let isFinder = sourceBundleID?.caseInsensitiveCompare("com.apple.finder") == .orderedSame
-            if !isFinder, fileURLs.count == 1, let pngData, pngData.count <= ClipboardIngestWorker.maxImageByteCount,
-               hasPNGSignature(pngData), (isTemporaryFileURL(fileURLs[0]) || isImageFileURL(fileURLs[0])) {
-                return makePayload(.image(data: pngData, isPNG: true), fallback: .files(paths))
+            if !isFinder, fileURLs.count == 1, let usablePNG,
+               (isTemporaryFileURL(fileURLs[0]) || isImageFileURL(fileURLs[0])) {
+                return makePayload(.image(data: usablePNG, isPNG: true), fallback: .files(paths))
             }
             return makePayload(.files(paths))
         }
 
         // Priority 2 vs 3: Text (when no image is present, or when positive text/document/tabular evidence accompanies an image).
         let rawText = pasteboard.string(forType: .string)
-        let htmlData = pasteboard.data(forType: .html).flatMap { $0.isEmpty ? nil : $0 }
-        let tiffData = pasteboard.data(forType: .tiff).flatMap { $0.isEmpty ? nil : $0 }
-        let otherImageData = (pngData == nil && tiffData == nil) ? firstOtherImageData(from: pasteboard, types: pasteboardTypes) : nil
+        let htmlData = dataSource.data(forType: .html).flatMap { $0.isEmpty ? nil : $0 }
+        // Skip TIFF when a valid in-limit PNG is already present. Requesting `.tiff` from a PNG-only
+        // pasteboard makes AppKit synthesize a large bitmap on the main thread.
+        let tiffData: Data? = usablePNG == nil
+            ? dataSource.data(forType: .tiff).flatMap { $0.isEmpty ? nil : $0 }
+            : nil
+        let otherImageData = (pngData == nil && tiffData == nil) ? firstOtherImageData(from: dataSource, types: pasteboardTypes) : nil
         let hasAnyImage = pngData != nil || tiffData != nil || otherImageData != nil
 
         if let value = rawText, !hasAnyImage || shouldPrioritizeTextOverImage(text: value, pasteboardTypes: pasteboardTypes, htmlData: htmlData, sourceBundleID: sourceBundleID) {
             guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   value.utf8.count <= ClipboardIngestWorker.maxTextByteCount,
                   !(ignoreSecrets && PrivacyPolicy.containsHighConfidenceSecret(value)) else { return nil }
-            let (richData, richExtension) = readRichPayload(from: pasteboard, htmlData: htmlData)
+            let (richData, richExtension) = readRichPayload(from: dataSource, htmlData: htmlData)
             return makePayload(.text(value, richData: richData, richExtension: richExtension))
         }
 
         // Image data without main-actor decoding or TIFF conversion.
-        if let candidate = pngData ?? tiffData ?? otherImageData {
-            guard candidate.count <= ClipboardIngestWorker.maxImageByteCount else { return nil }
-            let isPNG = (pngData != nil)
-            let fallback: CapturedPasteboardPayload.Content? = (isPNG && (tiffData?.count ?? .max) <= ClipboardIngestWorker.maxImageByteCount)
+        if let usablePNG {
+            return makePayload(.image(data: usablePNG, isPNG: true))
+        }
+        if let pngData, pngData.count <= ClipboardIngestWorker.maxImageByteCount {
+            let fallback: CapturedPasteboardPayload.Content? = (tiffData?.count ?? .max) <= ClipboardIngestWorker.maxImageByteCount
                 ? tiffData.map { .image(data: $0, isPNG: false) } : nil
-            return makePayload(.image(data: candidate, isPNG: isPNG), fallback: fallback)
+            return makePayload(.image(data: pngData, isPNG: true), fallback: fallback)
+        }
+        if let tiffData {
+            guard tiffData.count <= ClipboardIngestWorker.maxImageByteCount else { return nil }
+            return makePayload(.image(data: tiffData, isPNG: false))
+        }
+        if let otherImageData {
+            guard otherImageData.count <= ClipboardIngestWorker.maxImageByteCount else { return nil }
+            return makePayload(.image(data: otherImageData, isPNG: false))
+        }
+        if let pngData {
+            guard pngData.count <= ClipboardIngestWorker.maxImageByteCount else { return nil }
+            return makePayload(.image(data: pngData, isPNG: true))
         }
         return nil
+    }
+
+    static func usablePNGData(_ data: Data?) -> Data? {
+        guard let data, !data.isEmpty,
+              data.count <= ClipboardIngestWorker.maxImageByteCount,
+              hasPNGSignature(data) else { return nil }
+        return data
     }
 
     static func isPureImageApp(bundleID: String?) -> Bool {
@@ -218,8 +252,8 @@ enum PasteboardReader {
         return !visible.isEmpty && !isBareImageURLOrFilename(visible)
     }
 
-    private static func readRichPayload(from pasteboard: NSPasteboard, htmlData: Data?) -> (Data?, String?) {
-        if let rtf = pasteboard.data(forType: .rtf), !rtf.isEmpty, rtf.count <= ClipboardIngestWorker.maxRichBlobByteCount {
+    private static func readRichPayload(from dataSource: PasteboardTypedDataReading, htmlData: Data?) -> (Data?, String?) {
+        if let rtf = dataSource.data(forType: .rtf), !rtf.isEmpty, rtf.count <= ClipboardIngestWorker.maxRichBlobByteCount {
             return (rtf, "rtf")
         }
         if let htmlData, !htmlData.isEmpty, htmlData.count <= ClipboardIngestWorker.maxRichBlobByteCount {
@@ -228,10 +262,10 @@ enum PasteboardReader {
         return (nil, nil)
     }
 
-    private static func firstOtherImageData(from pasteboard: NSPasteboard, types: Set<String>) -> Data? {
+    private static func firstOtherImageData(from dataSource: PasteboardTypedDataReading, types: Set<String>) -> Data? {
         let excluded: Set<String> = [NSPasteboard.PasteboardType.png.rawValue, NSPasteboard.PasteboardType.tiff.rawValue]
         for rawType in types.sorted() where !excluded.contains(rawType) && (UTType(rawType)?.conforms(to: .image) == true) {
-            if let data = pasteboard.data(forType: NSPasteboard.PasteboardType(rawType)), !data.isEmpty { return data }
+            if let data = dataSource.data(forType: NSPasteboard.PasteboardType(rawType)), !data.isEmpty { return data }
         }
         return nil
     }
