@@ -390,7 +390,7 @@ struct PrivacyAndClassificationTests {
 
     @MainActor
     @Test("Global pinning invariant keeps (is_pinned DESC, last_used_at DESC) on add, touch, and unpin")
-    func pinningSortInvariant() throws {
+    func pinningSortInvariant() async throws {
         let dir = makeTempDir("modapaste-pin")
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = try HistoryStore(directoryURL: dir, inMemory: true)
@@ -429,6 +429,7 @@ struct PrivacyAndClassificationTests {
         #expect(library.items.map(\.text) == ["B", "D", "C", "A"])
 
         // Verify persisted SQLite ordering matches exactly.
+        await library.waitForPendingStoreWork()
         #expect(store.loadAll().map(\.text) == ["B", "D", "C", "A"])
 
         // Verify poller tolerance is configured for App Nap.
@@ -473,12 +474,13 @@ struct PrivacyAndClassificationTests {
 
         // Switch persistsHistory -> false: persistent DB/blobs cleared, session blob migrated & still readable.
         library.persistsHistory = false
+        await library.waitForPendingStoreWork()
         #expect(persistentStore.loadAll().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: persistentStore.blobURL(for: imgRel)!.path))
         #expect(FileManager.default.fileExists(atPath: sessionStore.blobURL(for: imgRel)!.path))
 
         pb.clearContents()
-        #expect(library.copy(imageItem))
+        #expect(await library.copy(imageItem))
         #expect(pb.data(forType: .png) != nil)
         let loadedThumb = await library.thumbnailCache.loadThumbnail(for: imageItem, store: library.activeStore)
         #expect(loadedThumb != nil)
@@ -494,6 +496,7 @@ struct PrivacyAndClassificationTests {
 
         // Removing item2 deletes its session blob immediately.
         library.remove(imageItem2)
+        await library.waitForPendingStoreWork()
         #expect(!FileManager.default.fileExists(atPath: sessionStore.blobURL(for: imgRel2)!.path))
 
         // Cleanup removes ephemeral session directory.
@@ -805,7 +808,7 @@ struct PrivacyAndClassificationTests {
 
     @MainActor
     @Test("SQLite enables secure_delete, truncates WAL on clears and non-persistent switch, and sweeps stale session dirs")
-    func secureDeleteWALTruncateAndStaleSessionSweep() throws {
+    func secureDeleteWALTruncateAndStaleSessionSweep() async throws {
         let (library, store, _, dir, cleanup) = try makeHarness("secure")
         defer { cleanup() }
         #expect(store.isSecureDeleteEnabled())
@@ -815,18 +818,24 @@ struct PrivacyAndClassificationTests {
 
         library.add(PasteItem(kind: .text, text: "p-" + String(repeating: "p", count: 4096), isPinned: true))
         library.add(PasteItem(kind: .text, text: "t-" + String(repeating: "t", count: 8192)))
+        await library.waitForPendingStoreWork()
         #expect(walSize() > 0)
         library.clearUnpinned()
+        await library.waitForPendingStoreWork()
         #expect(walSize() == 0)
 
         library.add(PasteItem(kind: .text, text: "c-" + String(repeating: "c", count: 8192)))
+        await library.waitForPendingStoreWork()
         #expect(walSize() > 0)
         library.clearAll()
+        await library.waitForPendingStoreWork()
         #expect(walSize() == 0)
 
         library.add(PasteItem(kind: .text, text: "x-" + String(repeating: "x", count: 8192)))
+        await library.waitForPendingStoreWork()
         #expect(walSize() > 0)
         library.persistsHistory = false
+        await library.waitForPendingStoreWork()
         #expect(walSize() == 0)
 
         let sweepRoot = makeTempDir("sweep-root")
@@ -896,6 +905,7 @@ struct PrivacyAndClassificationTests {
         library.persistsHistory = false
         #expect(library.mutationGeneration == gen0 + 1)
         await library.waitForPendingIngests()
+        await library.waitForPendingStoreWork()
         #expect(library.items.isEmpty && store.loadAll().isEmpty)
         let blobs = (try? FileManager.default.contentsOfDirectory(at: store.blobsDirectoryURL, includingPropertiesForKeys: nil)) ?? []
         let thumbs = (try? FileManager.default.contentsOfDirectory(at: store.thumbsDirectoryURL, includingPropertiesForKeys: nil)) ?? []

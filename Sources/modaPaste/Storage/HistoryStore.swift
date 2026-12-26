@@ -55,8 +55,13 @@ final class HistoryStore: @unchecked Sendable {
     let isEphemeralDirectory: Bool
 
     private let lock = OSAllocatedUnfairLock()
+    private let blobLock = OSAllocatedUnfairLock()
     private var db: OpaquePointer?
     private var inFlightBlobReservations: [String: Int] = [:]
+    /// Test seam: invoked at the start of blob file I/O, outside the SQLite lock.
+    var blobIOProbe: (() -> Void)?
+    /// Test seam: invoked at the start of `loadAll`, outside the SQLite lock.
+    var loadAllProbe: (() -> Void)?
 
     static func defaultBaseDirectoryURL(fileManager: FileManager = .default) -> URL {
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -200,7 +205,8 @@ final class HistoryStore: @unchecked Sendable {
 
     func destroyEphemeralDirectory() {
         guard isEphemeralDirectory else { return }
-        lock.withLock {
+        close()
+        blobLock.withLock {
             try? FileManager.default.removeItem(at: baseDirectoryURL)
         }
         let key = Self.normalizedDirectoryKey(baseDirectoryURL)
@@ -234,7 +240,8 @@ final class HistoryStore: @unchecked Sendable {
         guard let targetURL = blobURL(for: relativePath) else {
             throw HistoryStoreError.invalidBlobPath(relativePath)
         }
-        try lock.withLock {
+        blobIOProbe?()
+        try blobLock.withLock {
             let parent = targetURL.deletingLastPathComponent()
             try Self.ensurePrivateDirectory(parent)
             if !FileManager.default.fileExists(atPath: targetURL.path) {
@@ -246,9 +253,8 @@ final class HistoryStore: @unchecked Sendable {
 
     func readBlob(relativePath: String) -> Data? {
         guard let targetURL = blobURL(for: relativePath) else { return nil }
-        return lock.withLock {
-            try? Data(contentsOf: targetURL)
-        }
+        blobIOProbe?()
+        return try? Data(contentsOf: targetURL)
     }
 
     func copyBlobs(relativePaths: [String], to destination: HistoryStore) {
@@ -282,16 +288,18 @@ final class HistoryStore: @unchecked Sendable {
     }
 
     func deleteUnreferencedBlobs(relativePaths: [String], keeping stillReferenced: Set<String> = []) {
-        lock.withLock {
+        let toDelete = lock.withLock {
             let protected = stillReferenced.union(allProtectedBlobPathsLocked(db: db))
-            deleteBlobFilesLocked(relativePaths: relativePaths.filter { !protected.contains($0) })
+            return relativePaths.filter { !protected.contains($0) }
         }
+        deleteBlobFiles(relativePaths: toDelete)
     }
 
     // MARK: - CRUD & Queries
 
     func loadAll() -> [PasteItem] {
-        lock.withLock {
+        loadAllProbe?()
+        return lock.withLock {
             guard let db else { return [] }
             let sql = """
             SELECT id, kind, content_hash, plain_text, rich_blob_path, image_blob_path,
@@ -517,7 +525,7 @@ final class HistoryStore: @unchecked Sendable {
 
     @discardableResult
     func remove(id: UUID) -> [String] {
-        lock.withLock {
+        let toDelete: [String] = lock.withLock {
             guard let db else { return [] }
             let candidates = blobPaths(db: db, whereSQL: "WHERE id = ?", bind: { stmt in
                 sqlite3_bind_text(stmt, 1, id.uuidString, -1, sqliteTransient)
@@ -529,15 +537,15 @@ final class HistoryStore: @unchecked Sendable {
                 return []
             }
             let referenced = allProtectedBlobPathsLocked(db: db)
-            let toDelete = candidates.filter { !referenced.contains($0) }
-            deleteBlobFilesLocked(relativePaths: toDelete)
-            return toDelete
+            return candidates.filter { !referenced.contains($0) }
         }
+        deleteBlobFiles(relativePaths: toDelete)
+        return toDelete
     }
 
     @discardableResult
     func clearUnpinned() -> [String] {
-        lock.withLock {
+        let toDelete: [String] = lock.withLock {
             guard let db else { return [] }
             let candidates = blobPaths(db: db, whereSQL: "WHERE is_pinned = 0", bind: nil)
             guard case .success = execChecked(db: db, sql: "BEGIN IMMEDIATE;") else { return [] }
@@ -548,16 +556,16 @@ final class HistoryStore: @unchecked Sendable {
                 return []
             }
             let referenced = allProtectedBlobPathsLocked(db: db)
-            let toDelete = candidates.filter { !referenced.contains($0) }
-            deleteBlobFilesLocked(relativePaths: toDelete)
             _ = checkpointWALTruncateLocked(db: db)
-            return toDelete
+            return candidates.filter { !referenced.contains($0) }
         }
+        deleteBlobFiles(relativePaths: toDelete)
+        return toDelete
     }
 
     @discardableResult
     func clearAll() -> [String] {
-        lock.withLock {
+        let toDelete: [String] = lock.withLock {
             guard let db else { return [] }
             let candidates = Array(allReferencedBlobPathsLocked(db: db))
             guard case .success = execChecked(db: db, sql: "BEGIN IMMEDIATE;") else { return [] }
@@ -568,12 +576,12 @@ final class HistoryStore: @unchecked Sendable {
                 return []
             }
             let referenced = allProtectedBlobPathsLocked(db: db)
-            let toDelete = candidates.filter { !referenced.contains($0) }
-            deleteBlobFilesLocked(relativePaths: toDelete)
-            _ = cleanupOrphanedBlobsLocked(db: db)
             _ = checkpointWALTruncateLocked(db: db)
-            return toDelete
+            return candidates.filter { !referenced.contains($0) }
         }
+        deleteBlobFiles(relativePaths: toDelete)
+        _ = cleanupOrphanedBlobs()
+        return toDelete
     }
 
     func isSecureDeleteEnabled() -> Bool {
@@ -593,7 +601,7 @@ final class HistoryStore: @unchecked Sendable {
 
     @discardableResult
     func trim(capacity: Int) -> [String] {
-        lock.withLock {
+        let toDelete: [String] = lock.withLock {
             guard let db else { return [] }
             let pinnedCount = countRows(db: db, whereSQL: "WHERE is_pinned = 1")
             let totalCount = countRows(db: db, whereSQL: "")
@@ -640,10 +648,10 @@ final class HistoryStore: @unchecked Sendable {
             }
 
             let referenced = allProtectedBlobPathsLocked(db: db)
-            let toDelete = candidateBlobs.filter { !referenced.contains($0) }
-            deleteBlobFilesLocked(relativePaths: toDelete)
-            return toDelete
+            return candidateBlobs.filter { !referenced.contains($0) }
         }
+        deleteBlobFiles(relativePaths: toDelete)
+        return toDelete
     }
 
     @discardableResult
@@ -672,9 +680,31 @@ final class HistoryStore: @unchecked Sendable {
 
     @discardableResult
     func cleanupOrphanedBlobs() -> Int {
-        lock.withLock {
-            guard let db else { return 0 }
-            return cleanupOrphanedBlobsLocked(db: db)
+        blobIOProbe?()
+        var candidates: [(rel: String, url: URL)] = []
+        for subdir in [Self.blobsDirectoryName, Self.thumbsDirectoryName] {
+            let dirURL = baseDirectoryURL.appendingPathComponent(subdir, isDirectory: true)
+            guard let entries = try? FileManager.default.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for entry in entries {
+                candidates.append(("\(subdir)/\(entry.lastPathComponent)", entry))
+            }
+        }
+        let listed = candidates
+        let referenced = lock.withLock { allProtectedBlobPathsLocked(db: db) }
+        return blobLock.withLock {
+            var removedCount = 0
+            for candidate in listed where !referenced.contains(candidate.rel) {
+                let stillProtected = lock.withLock { allProtectedBlobPathsLocked(db: db).contains(candidate.rel) }
+                if stillProtected { continue }
+                if (try? FileManager.default.removeItem(at: candidate.url)) != nil {
+                    removedCount += 1
+                }
+            }
+            return removedCount
         }
     }
 
@@ -684,29 +714,6 @@ final class HistoryStore: @unchecked Sendable {
         var protected = db.map(allReferencedBlobPathsLocked(db:)) ?? []
         protected.formUnion(inFlightBlobReservations.keys)
         return protected
-    }
-
-    private func cleanupOrphanedBlobsLocked(db: OpaquePointer) -> Int {
-        let referenced = allProtectedBlobPathsLocked(db: db)
-        let fm = FileManager.default
-        var removedCount = 0
-        for subdir in [Self.blobsDirectoryName, Self.thumbsDirectoryName] {
-            let dirURL = baseDirectoryURL.appendingPathComponent(subdir, isDirectory: true)
-            guard let entries = try? fm.contentsOfDirectory(
-                at: dirURL,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            for entry in entries {
-                let rel = "\(subdir)/\(entry.lastPathComponent)"
-                if !referenced.contains(rel) {
-                    if (try? fm.removeItem(at: entry)) != nil {
-                        removedCount += 1
-                    }
-                }
-            }
-        }
-        return removedCount
     }
 
     private func checkpointWALTruncateLocked(db: OpaquePointer) -> Bool {
@@ -938,11 +945,16 @@ final class HistoryStore: @unchecked Sendable {
         Set(blobPaths(db: db, whereSQL: "", bind: nil))
     }
 
-    private func deleteBlobFilesLocked(relativePaths: [String]) {
-        let fm = FileManager.default
-        for rel in relativePaths {
-            if let url = blobURL(for: rel), fm.fileExists(atPath: url.path) {
-                try? fm.removeItem(at: url)
+    private func deleteBlobFiles(relativePaths: [String]) {
+        guard !relativePaths.isEmpty else { return }
+        blobIOProbe?()
+        blobLock.withLock {
+            for rel in relativePaths {
+                let stillProtected = lock.withLock { allProtectedBlobPathsLocked(db: db).contains(rel) }
+                if stillProtected { continue }
+                if let url = blobURL(for: rel), FileManager.default.fileExists(atPath: url.path) {
+                    try? FileManager.default.removeItem(at: url)
+                }
             }
         }
     }

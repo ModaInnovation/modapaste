@@ -249,6 +249,7 @@ struct HUDKeyboardAndFlowTests {
 
         // ⌘C copies only without opening settings
         #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_ANSI_C), modifiers: [.command], hasMarkedText: false))
+        await controller.waitForPendingPaste()
         #expect(pb.string(forType: .string) == "Alpha")
     }
 
@@ -333,7 +334,7 @@ struct HUDKeyboardAndFlowTests {
 
     @MainActor
     @Test("Paste without permission copies and shows an actionable toast without opening System Settings")
-    func pasteWithoutPermissionGracefulFallback() throws {
+    func pasteWithoutPermissionGracefulFallback() async throws {
         let suite = "modaPaste.tests.fallback.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -376,7 +377,7 @@ struct HUDKeyboardAndFlowTests {
             }
         )
 
-        controller.executePaste(item, targetPID: 9999, activateTarget: { true })
+        await controller.executePaste(item, targetPID: 9999, activateTarget: { true })
 
         #expect(pb.string(forType: .string) == "Graceful copy")
         #expect(requestCalls == 0)
@@ -388,7 +389,7 @@ struct HUDKeyboardAndFlowTests {
         #expect(toasts.first?.actionTitle != nil)
 
         // 没有目标应用时也要告知内容已复制。
-        controller.executePaste(item, targetPID: nil, activateTarget: { true })
+        await controller.executePaste(item, targetPID: nil, activateTarget: { true })
         #expect(toasts.count == 2)
         #expect(pasteCommandCalls == 0)
     }
@@ -546,7 +547,7 @@ struct HUDKeyboardAndFlowTests {
             }
         )
 
-        controller.executePaste(item, targetPID: targetPID, activateTarget: { true })
+        await controller.executePaste(item, targetPID: targetPID, activateTarget: { true })
 
         for _ in 0..<20 where sentCount == 0 {
             await Task.yield()
@@ -680,7 +681,7 @@ struct HUDKeyboardAndFlowTests {
             sleepNanoseconds: { _ in }
         )
 
-        failActivateController.executePaste(item, targetPID: 9999, activateTarget: { false })
+        await failActivateController.executePaste(item, targetPID: 9999, activateTarget: { false })
         #expect(sentCount == 0)
         #expect(toasts.count == 1)
         #expect(toasts.first?.tone == .info)
@@ -707,7 +708,7 @@ struct HUDKeyboardAndFlowTests {
             sleepNanoseconds: { _ in }
         )
 
-        timeoutController.executePaste(item, targetPID: 5678, activateTarget: { true })
+        await timeoutController.executePaste(item, targetPID: 5678, activateTarget: { true })
         for _ in 0..<30 where timeoutToasts.isEmpty {
             await Task.yield()
         }
@@ -738,7 +739,7 @@ struct HUDKeyboardAndFlowTests {
             sleepNanoseconds: { _ in }
         )
 
-        focusLostController.executePaste(item, targetPID: 5678, activateTarget: { true })
+        await focusLostController.executePaste(item, targetPID: 5678, activateTarget: { true })
         for _ in 0..<30 where focusLostToasts.isEmpty {
             await Task.yield()
         }
@@ -749,7 +750,7 @@ struct HUDKeyboardAndFlowTests {
 
     @MainActor
     @Test("Failed library.copy aborts paste and copyOnly without success toast or Command+V")
-    func failedCopyAbortsPasteAndCopyOnly() throws {
+    func failedCopyAbortsPasteAndCopyOnly() async throws {
         let suite = "modaPaste.tests.copyfail.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -783,11 +784,11 @@ struct HUDKeyboardAndFlowTests {
             sleepNanoseconds: { _ in }
         )
 
-        controller.copyOnly(missingImage)
+        await controller.copyOnlyAsync(missingImage)
         #expect(toasts.last?.tone == .warning)
         #expect(sentCount == 0)
 
-        controller.executePaste(missingImage, targetPID: 4242, activateTarget: { true })
+        await controller.executePaste(missingImage, targetPID: 4242, activateTarget: { true })
         #expect(toasts.count == 2)
         #expect(toasts.last?.tone == .warning)
         #expect(sentCount == 0)
