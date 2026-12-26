@@ -32,6 +32,7 @@ final class PasteStack: ObservableObject {
                                      filterSensitiveContent: filterSensitiveContent,
                                      customIgnoredBundleIDs: customIgnoredBundleIDs) { return false }
         if ignoreSecrets && (item.kind == .text || item.kind == .link) {
+            // Callers hydrate summaries before enqueue so secret checks see the full payload.
             if PrivacyPolicy.containsHighConfidenceSecret(item.text) || ModaSecretRedactor.containsSecret(item.text) {
                 return false
             }

@@ -302,7 +302,7 @@ final class HistoryStore: @unchecked Sendable {
         return lock.withLock {
             guard let db else { return [] }
             let sql = """
-            SELECT id, kind, content_hash, plain_text, rich_blob_path, image_blob_path,
+            SELECT id, kind, content_hash, \(Self.summaryPlainTextSQL), rich_blob_path, image_blob_path,
                    thumb_blob_path, file_paths_json, color_hex, source_bundle_id,
                    source_app_name, char_count, pixel_width, pixel_height,
                    is_pinned, created_at, last_used_at
@@ -310,6 +310,51 @@ final class HistoryStore: @unchecked Sendable {
             ORDER BY is_pinned DESC, last_used_at DESC, created_at DESC, id ASC;
             """
             return fetchItems(db: db, sql: sql, bind: nil)
+        }
+    }
+
+    func loadPlainText(id: UUID) -> String? {
+        lock.withLock {
+            guard let db else { return nil }
+            let sql = "SELECT plain_text FROM items WHERE id = ? LIMIT 1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, id.uuidString, -1, sqliteTransient)
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            return optionalText(stmt, 0) ?? ""
+        }
+    }
+
+    func loadPlainTexts(ids: [UUID]) -> [UUID: String] {
+        guard !ids.isEmpty else { return [:] }
+        return lock.withLock {
+            guard let db else { return [:] }
+            var result: [UUID: String] = [:]
+            result.reserveCapacity(ids.count)
+            let sql = "SELECT plain_text FROM items WHERE id = ? LIMIT 1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [:] }
+            defer { sqlite3_finalize(stmt) }
+            for id in ids {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_text(stmt, 1, id.uuidString, -1, sqliteTransient)
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    result[id] = optionalText(stmt, 0) ?? ""
+                }
+            }
+            return result
+        }
+    }
+
+    func hydratingFullText(_ items: [PasteItem]) -> [PasteItem] {
+        let missingIDs = items.compactMap { $0.hasResidentFullText ? nil : $0.id }
+        guard !missingIDs.isEmpty else { return items }
+        let texts = loadPlainTexts(ids: missingIDs)
+        return items.map { item in
+            guard !item.hasResidentFullText, let full = texts[item.id] else { return item }
+            return item.withFullText(full)
         }
     }
 
@@ -383,7 +428,7 @@ final class HistoryStore: @unchecked Sendable {
                 """)
                 let whereSQL = "WHERE " + clauses.joined(separator: " AND ")
                 let sql = """
-                SELECT i.id, i.kind, i.content_hash, i.plain_text, i.rich_blob_path, i.image_blob_path,
+                SELECT i.id, i.kind, i.content_hash, \(Self.summaryPlainTextSQL(column: "i.plain_text")), i.rich_blob_path, i.image_blob_path,
                        i.thumb_blob_path, i.file_paths_json, i.color_hex, i.source_bundle_id,
                        i.source_app_name, i.char_count, i.pixel_width, i.pixel_height,
                        i.is_pinned, i.created_at, i.last_used_at
@@ -407,7 +452,7 @@ final class HistoryStore: @unchecked Sendable {
                 """)
                 let whereSQL = "WHERE " + clauses.joined(separator: " AND ")
                 let sql = """
-                SELECT i.id, i.kind, i.content_hash, i.plain_text, i.rich_blob_path, i.image_blob_path,
+                SELECT i.id, i.kind, i.content_hash, \(Self.summaryPlainTextSQL(column: "i.plain_text")), i.rich_blob_path, i.image_blob_path,
                        i.thumb_blob_path, i.file_paths_json, i.color_hex, i.source_bundle_id,
                        i.source_app_name, i.char_count, i.pixel_width, i.pixel_height,
                        i.is_pinned, i.created_at, i.last_used_at
@@ -423,7 +468,7 @@ final class HistoryStore: @unchecked Sendable {
             } else {
                 let whereSQL = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
                 let sql = """
-                SELECT i.id, i.kind, i.content_hash, i.plain_text, i.rich_blob_path, i.image_blob_path,
+                SELECT i.id, i.kind, i.content_hash, \(Self.summaryPlainTextSQL(column: "i.plain_text")), i.rich_blob_path, i.image_blob_path,
                        i.thumb_blob_path, i.file_paths_json, i.color_hex, i.source_bundle_id,
                        i.source_app_name, i.char_count, i.pixel_width, i.pixel_height,
                        i.is_pinned, i.created_at, i.last_used_at
@@ -447,27 +492,29 @@ final class HistoryStore: @unchecked Sendable {
 
             let target: PasteItem
             let writeOK: Bool
-            if let existing = fetchByContentHash(db: db, contentHash: item.contentHash) {
+            let persisted = item.hasResidentFullText ? item : item.withFullText(loadPlainTextLocked(db: db, id: item.id) ?? item.text)
+            if let existing = fetchByContentHash(db: db, contentHash: persisted.contentHash) {
                 var merged = existing
-                merged.lastUsedAt = max(existing.lastUsedAt, item.lastUsedAt)
-                merged.sourceApp = item.sourceApp ?? existing.sourceApp
-                merged.sourceBundleID = item.sourceBundleID ?? existing.sourceBundleID
-                merged.richBlobPath = item.richBlobPath ?? existing.richBlobPath
-                merged.imageBlobPath = item.imageBlobPath ?? existing.imageBlobPath
-                merged.thumbBlobPath = item.thumbBlobPath ?? existing.thumbBlobPath
-                merged.pixelWidth = item.pixelWidth ?? existing.pixelWidth
-                merged.pixelHeight = item.pixelHeight ?? existing.pixelHeight
-                if !item.filePaths.isEmpty { merged.filePaths = item.filePaths }
-                merged.colorHex = item.colorHex ?? existing.colorHex
-                merged.charCount = item.charCount
-                merged.isPinned = existing.isPinned || item.isPinned
-                merged.text = item.text
-                merged.kind = item.kind
+                merged.lastUsedAt = max(existing.lastUsedAt, persisted.lastUsedAt)
+                merged.sourceApp = persisted.sourceApp ?? existing.sourceApp
+                merged.sourceBundleID = persisted.sourceBundleID ?? existing.sourceBundleID
+                merged.richBlobPath = persisted.richBlobPath ?? existing.richBlobPath
+                merged.imageBlobPath = persisted.imageBlobPath ?? existing.imageBlobPath
+                merged.thumbBlobPath = persisted.thumbBlobPath ?? existing.thumbBlobPath
+                merged.pixelWidth = persisted.pixelWidth ?? existing.pixelWidth
+                merged.pixelHeight = persisted.pixelHeight ?? existing.pixelHeight
+                if !persisted.filePaths.isEmpty { merged.filePaths = persisted.filePaths }
+                merged.colorHex = persisted.colorHex ?? existing.colorHex
+                merged.charCount = persisted.charCount
+                merged.isPinned = existing.isPinned || persisted.isPinned
+                merged.text = persisted.hasResidentFullText ? persisted.text : existing.text
+                merged.kind = persisted.kind
+                merged.storedLineCount = persisted.storedLineCount ?? existing.storedLineCount
                 target = merged
                 writeOK = updateItem(db: db, item: merged)
             } else {
-                target = item
-                writeOK = insertItem(db: db, item: item)
+                target = persisted
+                writeOK = insertItem(db: db, item: persisted)
             }
 
             guard writeOK, replaceFTS(db: db, item: target) else {
@@ -665,7 +712,10 @@ final class HistoryStore: @unchecked Sendable {
                 return false
             }
             for item in items {
-                guard insertItem(db: db, item: item), replaceFTS(db: db, item: item) else {
+                let persisted = item.hasResidentFullText ? item : item.withFullText(loadPlainTextLocked(db: db, id: item.id) ?? item.text)
+                guard persisted.hasResidentFullText,
+                      insertItem(db: db, item: persisted),
+                      replaceFTS(db: db, item: persisted) else {
                     _ = execChecked(db: db, sql: "ROLLBACK;")
                     return false
                 }
@@ -814,6 +864,25 @@ final class HistoryStore: @unchecked Sendable {
         return fetchItems(db: db, sql: sql) { stmt in
             sqlite3_bind_text(stmt, 1, contentHash, -1, sqliteTransient)
         }.first
+    }
+
+    private func loadPlainTextLocked(db: OpaquePointer, id: UUID) -> String? {
+        let sql = "SELECT plain_text FROM items WHERE id = ? LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, id.uuidString, -1, sqliteTransient)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return optionalText(stmt, 0) ?? ""
+    }
+
+    private static var summaryPlainTextSQL: String {
+        summaryPlainTextSQL(column: "plain_text")
+    }
+
+    private static func summaryPlainTextSQL(column: String) -> String {
+        let limit = PasteItem.summaryTextLimit
+        return "CASE WHEN length(\(column)) <= \(limit) THEN \(column) ELSE substr(\(column), 1, \(limit)) END"
     }
 
     private func insertItem(db: OpaquePointer, item: PasteItem) -> Bool {

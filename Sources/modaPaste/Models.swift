@@ -443,6 +443,8 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
     var isPinned: Bool
     var createdAt: Date
     var lastUsedAt: Date
+    /// Cached newline count from the full payload. Nil when only a summary is resident.
+    var storedLineCount: Int?
 
     init(
         id: UUID = UUID(),
@@ -461,7 +463,8 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         pixelHeight: Int? = nil,
         isPinned: Bool = false,
         createdAt: Date = .now,
-        lastUsedAt: Date? = nil
+        lastUsedAt: Date? = nil,
+        storedLineCount: Int? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -479,6 +482,14 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         self.isPinned = isPinned
         self.createdAt = createdAt
         self.lastUsedAt = lastUsedAt ?? createdAt
+        let resolvedCharCount = self.charCount
+        if let storedLineCount {
+            self.storedLineCount = storedLineCount
+        } else if text.count >= resolvedCharCount {
+            self.storedLineCount = Self.countLines(in: text)
+        } else {
+            self.storedLineCount = nil
+        }
 
         if let contentHash, !contentHash.isEmpty {
             self.contentHash = contentHash
@@ -552,7 +563,39 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         return "\(pixelWidth) × \(pixelHeight)"
     }
 
-    var lineCount: Int {
+    /// In-memory history rows keep at most this many characters of `plain_text`.
+    static let summaryTextLimit = 2_048
+
+    var hasResidentFullText: Bool {
+        text.count >= charCount
+    }
+
+    var residentTextByteCount: Int {
+        text.utf8.count
+    }
+
+    func summarized(limit: Int = PasteItem.summaryTextLimit) -> PasteItem {
+        guard text.count > limit else { return self }
+        var copy = self
+        if copy.storedLineCount == nil, copy.hasResidentFullText {
+            copy.storedLineCount = Self.countLines(in: text)
+        }
+        copy.text = String(text.prefix(limit))
+        return copy
+    }
+
+    func withFullText(_ fullText: String) -> PasteItem {
+        var copy = self
+        copy.text = fullText
+        copy.charCount = fullText.count
+        copy.storedLineCount = Self.countLines(in: fullText)
+        if kind == .color {
+            copy.colorHex = colorHex ?? ClipboardClassifier.parseColorHex(fullText)
+        }
+        return copy
+    }
+
+    static func countLines(in text: String) -> Int {
         guard !text.isEmpty else { return 0 }
         var count = 1
         var previous: UInt8 = 0
@@ -564,6 +607,11 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         return count
     }
 
+    var lineCount: Int {
+        if let storedLineCount { return storedLineCount }
+        return Self.countLines(in: text)
+    }
+
     /// 预览只排版开头部分，超长文本全文排版会卡住主线程数秒。复制和粘贴始终使用全文。
     static let previewTextLimit = 20_000
 
@@ -572,7 +620,7 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
     }
 
     var isPreviewTruncated: Bool {
-        text.dropFirst(Self.previewTextLimit).isEmpty == false
+        charCount > Self.previewTextLimit || text.dropFirst(Self.previewTextLimit).isEmpty == false
     }
 
     var linkURL: URL? {
@@ -673,9 +721,10 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
                 pasteboard.clearContents()
                 return pasteboard.writeObjects(existingURLs)
             }
-            guard !text.isEmpty else { return false }
+            let plain = payload?.plainText ?? text
+            guard !plain.isEmpty else { return false }
             pasteboard.clearContents()
-            return pasteboard.setString(text, forType: .string)
+            return pasteboard.setString(plain, forType: .string)
 
         case .image:
             let data: Data?
@@ -718,7 +767,8 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
                 richPayload = nil
             }
             pasteboard.clearContents()
-            let ok = pasteboard.setString(text, forType: .string)
+            let plain = payload?.plainText ?? text
+            let ok = pasteboard.setString(plain, forType: .string)
             if let (data, type) = richPayload {
                 pasteboard.setData(data, forType: type)
             }
@@ -774,4 +824,5 @@ struct PasteBlobPayload: Sendable {
     var imageData: Data? = nil
     var richData: Data? = nil
     var richPasteboardType: NSPasteboard.PasteboardType? = nil
+    var plainText: String? = nil
 }

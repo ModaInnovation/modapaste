@@ -2,6 +2,66 @@ import AppKit
 import Foundation
 import ImageIO
 
+enum ImageDownsampler {
+    static func panelPreviewMaxPixelSize(
+        pointSize: CGSize = CGSize(width: 720, height: 480),
+        scale: CGFloat = NSScreen.main?.backingScaleFactor ?? 2
+    ) -> Int {
+        let longest = max(pointSize.width, pointSize.height)
+        return max(1, Int((longest * max(scale, 1)).rounded(.up)))
+    }
+
+    static func pixelSize(of image: NSImage) -> (width: Int, height: Int) {
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return (cgImage.width, cgImage.height)
+        }
+        if let rep = image.representations.max(by: { $0.pixelsWide * $0.pixelsHigh < $1.pixelsWide * $1.pixelsHigh }) {
+            return (max(rep.pixelsWide, 1), max(rep.pixelsHigh, 1))
+        }
+        return (max(Int(image.size.width.rounded(.up)), 1), max(Int(image.size.height.rounded(.up)), 1))
+    }
+
+    static func cacheCost(of image: NSImage) -> Int {
+        let size = pixelSize(of: image)
+        return max(1, size.width * size.height * 4)
+    }
+
+    static func sourcePixelSize(at url: URL) -> (width: Int, height: Int)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return nil
+        }
+        let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        guard width > 0, height > 0 else { return nil }
+        return (width, height)
+    }
+
+    static func downsampleCGImage(at url: URL, maxPixelSize: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let pixelCap = max(1, maxPixelSize)
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: pixelCap,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
+    static func downsampleImage(at url: URL, maxPixelSize: Int, scale: CGFloat = NSScreen.main?.backingScaleFactor ?? 2) -> NSImage? {
+        guard let cgImage = downsampleCGImage(at: url, maxPixelSize: maxPixelSize) else { return nil }
+        let pointScale = max(scale, 1)
+        return NSImage(
+            cgImage: cgImage,
+            size: NSSize(
+                width: CGFloat(cgImage.width) / pointScale,
+                height: CGFloat(cgImage.height) / pointScale
+            )
+        )
+    }
+}
+
 @MainActor
 final class ThumbnailCache {
     private let cache = NSCache<NSString, NSImage>()
@@ -36,35 +96,27 @@ final class ThumbnailCache {
 
         let loaded: NSImage? = await Task.detached(priority: .userInitiated) {
             if let thumbURL,
-               let image = NSImage(contentsOf: thumbURL) {
+               let image = ImageDownsampler.downsampleImage(at: thumbURL, maxPixelSize: maxPixel) {
                 return image
             }
             if let imageURL,
-               let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil) {
-                let options: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-                    kCGImageSourceShouldCacheImmediately: true,
-                ]
-                if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                    return NSImage(
-                        cgImage: cgImage,
-                        size: NSSize(width: cgImage.width, height: cgImage.height)
-                    )
-                }
+               let image = ImageDownsampler.downsampleImage(at: imageURL, maxPixelSize: maxPixel) {
+                return image
             }
             return nil
         }.value
 
         if let loaded {
-            let cost = max(1, Int(loaded.size.width * loaded.size.height * 4))
-            cache.setObject(loaded, forKey: cacheKey as NSString, cost: cost)
+            cache.setObject(loaded, forKey: cacheKey as NSString, cost: ImageDownsampler.cacheCost(of: loaded))
         }
         return loaded
     }
 
-    func loadFullImage(for item: PasteItem, store: HistoryStore) async -> (image: NSImage?, byteSize: Int64?) {
+    func loadFullImage(
+        for item: PasteItem,
+        store: HistoryStore,
+        maxPixelSize: Int = ImageDownsampler.panelPreviewMaxPixelSize()
+    ) async -> (image: NSImage?, byteSize: Int64?) {
         guard item.kind == .image, let path = item.imageBlobPath else {
             return (nil, nil)
         }
@@ -79,13 +131,12 @@ final class ThumbnailCache {
         let result: (NSImage?, Int64?) = await Task.detached(priority: .userInitiated) {
             let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
             let size = (attrs?[.size] as? NSNumber)?.int64Value
-            let image = NSImage(contentsOf: url)
+            let image = ImageDownsampler.downsampleImage(at: url, maxPixelSize: maxPixelSize)
             return (image, size)
         }.value
 
         if let image = result.0 {
-            let cost = max(1, Int(image.size.width * image.size.height * 4))
-            fullImageCache.setObject(image, forKey: path as NSString, cost: cost)
+            fullImageCache.setObject(image, forKey: path as NSString, cost: ImageDownsampler.cacheCost(of: image))
         }
         return result
     }
