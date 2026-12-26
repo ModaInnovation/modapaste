@@ -75,16 +75,12 @@ struct PastePanelView: View {
     @FocusState private var searching: Bool
     @ViewState private var pointerTracker = PointerMovementTracker()
 
-    private var searchMatches: [PasteSearchMatch] {
-        library.searchMatches(query: controller.query, filter: controller.filter)
-    }
-
     private func resolvedSelectedItem(in results: [PasteItem]) -> PasteItem? {
         controller.selectedItem(in: results)
     }
 
     var body: some View {
-        let matchEntries = searchMatches
+        let matchEntries = controller.displayedMatches
         let results = matchEntries.map(\.item)
         let selectedItem = resolvedSelectedItem(in: results)
         let selectedID = selectedItem?.id
@@ -163,23 +159,21 @@ struct PastePanelView: View {
         }
         .onChange(of: controller.query) {
             pointerTracker.suppressHover()
-            controller.selectedID = searchMatches.first?.item.id
             searching = (quickLookItem == nil)
         }
         .onChange(of: controller.filter) {
             pointerTracker.suppressHover()
-            controller.selectedID = searchMatches.first?.item.id
             searching = (quickLookItem == nil)
         }
-        .onChange(of: results.map(\.id)) {
-            controller.syncSelection(in: results)
+        .onChange(of: controller.displayedMatches.map(\.item.id)) {
+            controller.syncSelection(in: controller.displayedMatches.map(\.item))
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             guard note.object is PastePanel else { return }
             controller.syncQuickLookState()
             pointerTracker.start()
             searching = !controller.isQuickLookPresented
-            controller.syncSelection(in: searchMatches.map(\.item))
+            controller.syncSelection(in: controller.displayedMatches.map(\.item))
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
             guard note.object is PastePanel else { return }
@@ -370,7 +364,8 @@ struct PastePanelView: View {
                 ScrollViewReader { scroll in
                     ScrollView {
                         LazyVStack(spacing: 1) {
-                            ForEach(Array(matches.enumerated()), id: \.element.item.id) { index, match in
+                            ForEach(matches.indices, id: \.self) { index in
+                                let match = matches[index]
                                 let item = match.item
                                 PasteRow(
                                     item: item,
@@ -407,10 +402,7 @@ struct PastePanelView: View {
                     .onChange(of: controller.searchFocusRequestTick) {
                         if let first = results.first { scroll.scrollTo(first.id, anchor: .top) }
                     }
-                    .onChange(of: controller.query) {
-                        if let first = results.first { scroll.scrollTo(first.id, anchor: .top) }
-                    }
-                    .onChange(of: controller.filter) {
+                    .onChange(of: controller.searchScrollTick) {
                         if let first = results.first { scroll.scrollTo(first.id, anchor: .top) }
                     }
                 }

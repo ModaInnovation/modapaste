@@ -157,8 +157,20 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     let diagnostics: DiagnosticCenter
     let permissionMonitor: PermissionMonitor
 
-    @Published var query = ""
-    @Published var filter: PasteFilter = .all
+    @Published var query = "" {
+        didSet {
+            guard oldValue != query else { return }
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            scheduleSearch(immediate: trimmed.isEmpty)
+        }
+    }
+    @Published var filter: PasteFilter = .all {
+        didSet {
+            guard oldValue != filter else { return }
+            scheduleSearch(immediate: true)
+        }
+    }
+    @Published private(set) var displayedMatches: [PasteSearchMatch] = []
     @Published var selectedID: UUID?
     @Published private(set) var quickLookItemID: UUID?
     @Published var settingsPage: SettingsPage = .clipboard
@@ -181,6 +193,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
     @Published private(set) var lastKeyboardNavigationTick: Int = 0
     @Published private(set) var searchFocusRequestTick: Int = 0
+    @Published private(set) var searchScrollTick: Int = 0
 
     var pasteAccessStatus: ModaPermissionStatus {
         permissionMonitor.status(for: .postEvent)
@@ -219,7 +232,15 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     private var lastExternalAppAttribution: AppAttribution?
     private var pendingAutoPasteTask: Task<Void, Never>?
     private var pasteStackCancellable: AnyCancellable?
+    private var searchCancellables: Set<AnyCancellable> = []
+    private var searchTask: Task<Void, Never>?
+    private var searchGeneration: UInt64 = 0
+    private var appliedSearchQuery = ""
+    private var appliedSearchFilter: PasteFilter = .all
+    private var pendingRevealFallback: Int?
     private var lastInvocationSource: PanelInvocationSource = .hotkey
+    /// Typing debounce. Clear-query and filter changes bypass this delay.
+    var searchDebounceNanoseconds: UInt64 = 100_000_000
 
     init(
         library: ClipboardLibrary? = nil,
@@ -307,6 +328,24 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             .sink { [weak self] items, active in
                 self?.updateStatusItemStackBadge(count: items.count, isActive: active)
             }
+        self.library.$items
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.scheduleSearch(immediate: true)
+            }
+            .store(in: &searchCancellables)
+        self.library.$persistsHistory
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.scheduleSearch(immediate: true)
+            }
+            .store(in: &searchCancellables)
+        NotificationCenter.default.publisher(for: ModaLocale.changedNotification)
+            .sink { [weak self] _ in
+                self?.scheduleSearch(immediate: true)
+            }
+            .store(in: &searchCancellables)
+        scheduleSearch(immediate: true)
     }
 
     func diagnosticContributor() -> PasteDiagnosticContributor {
@@ -538,7 +577,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         query = ""
         filter = .all
         quickLookItemID = nil
-        selectedID = currentMatches().first?.id
+        scheduleSearch(immediate: true)
+        selectedID = currentMatches().first?.id ?? library.items.first?.id
         searchFocusRequestTick &+= 1
         position(panel, source: source)
         panel.presentPanel()
@@ -573,7 +613,58 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func currentMatches() -> [PasteItem] {
-        library.filtered(query: query, filter: filter)
+        displayedMatches.map(\.item)
+    }
+
+    func waitForPendingSearch() async {
+        while let task = searchTask {
+            let generation = searchGeneration
+            await task.value
+            if generation == searchGeneration {
+                return
+            }
+        }
+    }
+
+    private func scheduleSearch(immediate: Bool) {
+        searchGeneration &+= 1
+        let generation = searchGeneration
+        searchTask?.cancel()
+        let query = self.query
+        let filter = self.filter
+        let debounce = searchDebounceNanoseconds
+        searchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !immediate {
+                try? await Task.sleep(nanoseconds: debounce)
+                guard !Task.isCancelled, generation == self.searchGeneration else { return }
+            }
+            let matches = await self.library.searchMatchesOffMain(query: query, filter: filter)
+            guard !Task.isCancelled, generation == self.searchGeneration else { return }
+            self.applySearchResults(matches, query: query, filter: filter)
+        }
+    }
+
+    private func applySearchResults(_ matches: [PasteSearchMatch], query: String, filter: PasteFilter) {
+        displayedMatches = matches
+        let results = matches.map(\.item)
+        let queryOrFilterChanged = query != appliedSearchQuery || filter != appliedSearchFilter
+        appliedSearchQuery = query
+        appliedSearchFilter = filter
+        if queryOrFilterChanged {
+            selectedID = results.first?.id
+            pendingRevealFallback = nil
+            searchScrollTick &+= 1
+        } else if let fallback = pendingRevealFallback {
+            pendingRevealFallback = nil
+            if !results.contains(where: { $0.id == selectedID }) {
+                selectedID = results.isEmpty ? nil : results[min(fallback, results.count - 1)].id
+            }
+            lastKeyboardNavigationTick &+= 1
+        } else {
+            syncSelection(in: results)
+        }
+        syncQuickLookState()
     }
 
     func selectedIndex(in results: [PasteItem]) -> Int? {
@@ -699,10 +790,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             pasteNextFromStack()
         case .cycleFilter(let forward):
             filter = filter.cycled(forward: forward)
-            selectedID = currentMatches().first?.id
         case .clearQuery:
             query = ""
-            selectedID = currentMatches().first?.id
         case .closePanel:
             closePanel()
         case .openSettings:
@@ -713,9 +802,10 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
     func togglePin(_ item: PasteItem) {
         let index = currentMatches().firstIndex { $0.id == item.id }
+        pendingRevealFallback = index
         library.togglePin(item)
         selectedID = item.id
-        revealSelection(fallbackIndex: index)
+        lastKeyboardNavigationTick &+= 1
     }
 
     /// 删除无法撤销，置顶记录需要先取消置顶。
@@ -728,8 +818,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         if quickLookItemID == item.id {
             dismissQuickLook()
         }
+        pendingRevealFallback = index
         library.remove(item)
-        revealSelection(fallbackIndex: index)
     }
 
     func toggleQuickLook(for item: PasteItem) {
