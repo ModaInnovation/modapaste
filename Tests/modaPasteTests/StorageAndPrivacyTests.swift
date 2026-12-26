@@ -978,3 +978,190 @@ struct PrivacyAndClassificationTests {
         #expect((await library.captureFromPasteboard(pb, frontmostApp: nil))?.text == token)
     }
 }
+
+private final class RecordingPasteboardDataSource: PasteboardTypedDataReading {
+    let pasteboard: NSPasteboard
+    private(set) var requestedTypes: [NSPasteboard.PasteboardType] = []
+
+    init(pasteboard: NSPasteboard) {
+        self.pasteboard = pasteboard
+    }
+
+    func data(forType dataType: NSPasteboard.PasteboardType) -> Data? {
+        requestedTypes.append(dataType)
+        return pasteboard.data(forType: dataType)
+    }
+}
+
+@Suite("Clipboard ingest path & changeCount commit")
+struct ClipboardIngestPathTests {
+    @MainActor
+    private func makeHarness(_ prefix: String) throws -> (ClipboardLibrary, HistoryStore, NSPasteboard, () -> Void) {
+        let dir = makeTempDir(prefix)
+        let store = try HistoryStore(directoryURL: dir, inMemory: true)
+        let suite = "modaPaste.tests.\(prefix).\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let pb = NSPasteboard.withUniqueName()
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: pb)
+        return (library, store, pb, {
+            pb.releaseGlobally()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        })
+    }
+
+    @MainActor
+    @Test("PNG-only clipboard skips TIFF reads while TIFF-only clipboard still captures")
+    func pngOnlySkipsTIFFAndTIFFOnlyStillCaptures() async throws {
+        let (library, _, pb, cleanup) = try makeHarness("png-tiff")
+        defer { cleanup() }
+
+        let png = makePNGData(width: 64, height: 48, color: .systemBlue)
+        pb.clearContents()
+        pb.setData(png, forType: .png)
+        let pngRecorder = RecordingPasteboardDataSource(pasteboard: pb)
+        let pngPayload = try #require(PasteboardReader.readPayload(
+            from: pb,
+            filterSensitiveContent: true,
+            customIgnoredBundleIDs: [],
+            frontmostApp: nil,
+            dataSource: pngRecorder
+        ))
+        guard case .image(let pngBytes, let isPNG) = pngPayload.content else {
+            Issue.record("PNG-only pasteboard should capture image content")
+            return
+        }
+        #expect(isPNG && pngBytes == png)
+        #expect(pngRecorder.requestedTypes.contains(.png))
+        #expect(!pngRecorder.requestedTypes.contains(.tiff))
+
+        let tiff = makeTIFFData(width: 72, height: 36, color: .systemOrange)
+        pb.clearContents()
+        pb.setData(tiff, forType: .tiff)
+        let tiffRecorder = RecordingPasteboardDataSource(pasteboard: pb)
+        let tiffPayload = try #require(PasteboardReader.readPayload(
+            from: pb,
+            filterSensitiveContent: true,
+            customIgnoredBundleIDs: [],
+            frontmostApp: nil,
+            dataSource: tiffRecorder
+        ))
+        guard case .image(_, let tiffIsPNG) = tiffPayload.content else {
+            Issue.record("TIFF-only pasteboard should capture image content")
+            return
+        }
+        #expect(!tiffIsPNG)
+        #expect(tiffRecorder.requestedTypes.contains(.tiff))
+
+        let tiffItem = try #require(await library.captureFromPasteboard(pb, frontmostApp: nil))
+        #expect(tiffItem.kind == .image && tiffItem.pixelWidth == 72 && tiffItem.pixelHeight == 36)
+    }
+
+    @MainActor
+    @Test("Invalid or oversized PNG still falls back to TIFF")
+    func invalidOrOversizedPNGFallsBackToTIFF() throws {
+        let (_, _, pb, cleanup) = try makeHarness("png-fallback")
+        defer { cleanup() }
+        let tiff = makeTIFFData(width: 40, height: 40)
+
+        pb.clearContents()
+        pb.setData(Data("not-a-valid-png".utf8), forType: .png)
+        pb.setData(tiff, forType: .tiff)
+        let invalidRecorder = RecordingPasteboardDataSource(pasteboard: pb)
+        let invalidPayload = try #require(PasteboardReader.readPayload(
+            from: pb,
+            filterSensitiveContent: true,
+            customIgnoredBundleIDs: [],
+            frontmostApp: nil,
+            dataSource: invalidRecorder
+        ))
+        #expect(invalidRecorder.requestedTypes.contains(.tiff))
+        #expect(invalidPayload.fallbackContent != nil)
+
+        pb.clearContents()
+        pb.setData(Data(count: ClipboardIngestWorker.maxImageByteCount + 1), forType: .png)
+        pb.setData(tiff, forType: .tiff)
+        let oversizedRecorder = RecordingPasteboardDataSource(pasteboard: pb)
+        let oversizedPayload = try #require(PasteboardReader.readPayload(
+            from: pb,
+            filterSensitiveContent: true,
+            customIgnoredBundleIDs: [],
+            frontmostApp: nil,
+            dataSource: oversizedRecorder
+        ))
+        guard case .image(_, let isPNG) = oversizedPayload.content else {
+            Issue.record("Oversized PNG should fall back to TIFF image content")
+            return
+        }
+        #expect(!isPNG)
+        #expect(oversizedRecorder.requestedTypes.contains(.tiff))
+    }
+
+    @MainActor
+    @Test("Transient read or ingest failure keeps lastChangeCount and retries without duplicate in-flight ingest")
+    func changeCountAdvancesOnlyAfterSuccessfulIngest() async throws {
+        let (library, _, pb, cleanup) = try makeHarness("changecount")
+        defer { cleanup() }
+
+        pb.clearContents()
+        pb.setString("retry-after-read-failure", forType: .string)
+        let copiedCount = pb.changeCount
+        let baseline = library.currentLastChangeCount
+        #expect(copiedCount != baseline)
+
+        library.simulatedPollReadFailures = 1
+        library.pollOnce()
+        #expect(library.currentLastChangeCount == baseline)
+        #expect(library.items.isEmpty)
+        #expect(library.pendingIngestCount == 0)
+
+        library.pollOnce()
+        #expect(library.currentLastChangeCount == baseline)
+        #expect(library.pendingIngestCount == 1)
+        library.pollOnce()
+        #expect(library.pendingIngestCount == 1)
+        await library.waitForPendingIngests()
+        #expect(library.items.map(\.text) == ["retry-after-read-failure"])
+        #expect(library.currentLastChangeCount == copiedCount)
+
+        pb.clearContents()
+        pb.setString("retry-after-ingest-failure", forType: .string)
+        let secondCount = pb.changeCount
+        library.simulatedPollIngestFailures = 1
+        library.pollOnce()
+        #expect(library.pendingIngestCount == 1)
+        library.pollOnce()
+        #expect(library.pendingIngestCount == 1)
+        await library.waitForPendingIngests()
+        #expect(library.items.map(\.text) == ["retry-after-read-failure"])
+        #expect(library.currentLastChangeCount == copiedCount)
+
+        library.pollOnce()
+        await library.waitForPendingIngests()
+        #expect(Set(library.items.map(\.text)) == ["retry-after-read-failure", "retry-after-ingest-failure"])
+        #expect(library.currentLastChangeCount == secondCount)
+        #expect(library.items.count == 2)
+    }
+
+    @MainActor
+    @Test("Ignored privacy or empty pasteboard content still advances lastChangeCount")
+    func ignoredContentAdvancesChangeCountWithoutRetry() async throws {
+        let (library, _, pb, cleanup) = try makeHarness("changecount-ignore")
+        defer { cleanup() }
+
+        pb.clearContents()
+        pb.setString("secret-from-ignored", forType: .string)
+        pb.setString("com.apple.Passwords", forType: PrivacyPolicy.sourcePasteboardType)
+        let ignoredCount = pb.changeCount
+        library.pollOnce()
+        await library.waitForPendingIngests()
+        #expect(library.items.isEmpty)
+        #expect(library.currentLastChangeCount == ignoredCount)
+
+        pb.clearContents()
+        let emptyCount = pb.changeCount
+        library.pollOnce()
+        #expect(library.currentLastChangeCount == emptyCount)
+        #expect(library.items.isEmpty)
+    }
+}

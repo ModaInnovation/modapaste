@@ -140,6 +140,10 @@ final class ClipboardLibrary: ObservableObject {
         lastChangeCount
     }
 
+    var pendingIngestCount: Int {
+        inFlightIngestTasks.count
+    }
+
     var isPollerActive: Bool {
         poller != nil
     }
@@ -158,6 +162,12 @@ final class ClipboardLibrary: ObservableObject {
     private var didRunStartupMaintenance = false
     private var isUpdatingPauseState = false
     private var lastChangeCount: Int
+    /// Change counts whose pasteboard payload is currently being ingested.
+    private var inFlightPollChangeCounts: Set<Int> = []
+    /// Test seam: remaining poll cycles that should treat the pasteboard read as a transient failure.
+    var simulatedPollReadFailures = 0
+    /// Test seam: remaining poll ingest attempts that should fail before commit.
+    var simulatedPollIngestFailures = 0
     private var libraryVersion: Int = 0
     private(set) var mutationGeneration: UInt64 = 0
     private var cachedSearchKey: SearchCacheKey?
@@ -591,8 +601,16 @@ final class ClipboardLibrary: ObservableObject {
     func pollOnce(attributedApp: AppAttribution? = nil) {
         guard suspensionReasons.isEmpty else { return }
         _ = checkTimedPauseExpiration()
-        guard !isPaused, pasteboard.changeCount != lastChangeCount else { return }
-        lastChangeCount = pasteboard.changeCount
+        guard !isPaused else { return }
+        let capturedChangeCount = pasteboard.changeCount
+        guard capturedChangeCount != lastChangeCount else { return }
+        guard !inFlightPollChangeCounts.contains(capturedChangeCount) else { return }
+
+        if simulatedPollReadFailures > 0 {
+            simulatedPollReadFailures -= 1
+            return
+        }
+
         guard let payload = PasteboardReader.readPayload(
             from: pasteboard,
             filterSensitiveContent: filterSensitiveContent,
@@ -600,14 +618,25 @@ final class ClipboardLibrary: ObservableObject {
             customIgnoredBundleIDs: Set(ignoredBundleIDs),
             attributedApp: attributedApp
         ) else {
+            // Privacy blocks, empty pasteboards, secrets, and oversized rejects are terminal for this change.
+            markPollChangeCountHandled(capturedChangeCount)
             return
         }
+
+        inFlightPollChangeCounts.insert(capturedChangeCount)
         let worker = ingestWorker
         let targetStore = activeStore
         let generation = mutationGeneration
         let taskID = UUID()
         let task = Task { @MainActor [weak self] in
-            defer { self?.inFlightIngestTasks.removeValue(forKey: taskID) }
+            defer {
+                self?.inFlightIngestTasks.removeValue(forKey: taskID)
+                self?.inFlightPollChangeCounts.remove(capturedChangeCount)
+            }
+            if let self, self.simulatedPollIngestFailures > 0 {
+                self.simulatedPollIngestFailures -= 1
+                return
+            }
             guard let result = await worker.ingestReservingBlobs(payload, into: targetStore) else { return }
             let (item, reservation) = result
             defer { reservation.release() }
@@ -620,11 +649,22 @@ final class ClipboardLibrary: ObservableObject {
                 reservation.release()
                 let keepOnTarget: Set<String> = (targetStore === self.activeStore) ? Set(self.items.flatMap(\.blobPaths)) : []
                 targetStore.deleteUnreferencedBlobs(relativePaths: item.blobPaths, keeping: keepOnTarget)
+                // The change was observed; retrying would resurrect items after clear/pause/cancel.
+                self.markPollChangeCountHandled(capturedChangeCount)
                 return
             }
             self.commitIngestedItem(item, writtenTo: targetStore, reservation: reservation)
+            self.markPollChangeCountHandled(capturedChangeCount)
         }
         inFlightIngestTasks[taskID] = task
+    }
+
+    /// Advance `lastChangeCount` only after this capture is fully handled, without rewinding a later self-copy sync.
+    private func markPollChangeCountHandled(_ capturedChangeCount: Int) {
+        if lastChangeCount == pasteboard.changeCount && pasteboard.changeCount != capturedChangeCount {
+            return
+        }
+        lastChangeCount = capturedChangeCount
     }
 
     private func commitIngestedItem(_ item: PasteItem, writtenTo targetStore: HistoryStore, reservation: BlobReservation) {
