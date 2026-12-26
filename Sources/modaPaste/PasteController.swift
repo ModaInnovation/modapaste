@@ -231,6 +231,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     private var lastExternalApp: NSRunningApplication?
     private var lastExternalAppAttribution: AppAttribution?
     private var pendingAutoPasteTask: Task<Void, Never>?
+    private var pendingPasteTask: Task<Void, Never>?
+    private var pasteGeneration: UInt64 = 0
     private var pasteStackCancellable: AnyCancellable?
     private var searchCancellables: Set<AnyCancellable> = []
     private var searchTask: Task<Void, Never>?
@@ -323,6 +325,14 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             self?.pasteStack.reset()
             self?.dismissQuickLook()
         }
+        self.library.onPersistenceFailure = { [weak self] message in
+            self?.diagnostics.error(
+                category: "storage",
+                event: "persistence_failed",
+                fields: ["reason": message]
+            )
+            self?.showWarningToast(tr("无法保存剪贴板历史", "Could not save clipboard history."))
+        }
         pasteStackCancellable = pasteStack.$items
             .combineLatest(pasteStack.$isActive)
             .sink { [weak self] items, active in
@@ -379,6 +389,10 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         makeStatusItem()
         buildMainMenu()
         library.start()
+        Task { @MainActor [weak self] in
+            await self?.library.waitForStartupLoad()
+            self?.presentOnboardingIfNeeded()
+        }
         UpdateCenter.shared.onEvent = diagnostics.updateEventHandler()
         UpdateCenter.shared.start()
         hotKeys.perform = { [weak self] action in
@@ -408,8 +422,6 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             self, selector: #selector(applicationDidActivate(_:)),
             name: NSWorkspace.didActivateApplicationNotification, object: nil
         )
-
-        presentOnboardingIfNeeded()
     }
 
     @objc private func applicationDidActivate(_ notification: Notification) {
@@ -897,7 +909,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         guard let item = pasteStack.dequeueNext() else {
             showBriefToast("square.stack.3d.up", tr("粘贴栈为空", "Paste Stack is empty"), tone: .info); return
         }
-        executePaste(item, targetPID: targetPID, activateTarget: activateTarget)
+        startPaste(item, targetPID: targetPID, activateTarget: activateTarget)
     }
 
     func pasteTransformed(_ item: PasteItem, transform: ClipboardTransformKind) {
@@ -1107,7 +1119,14 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func copyOnly(_ item: PasteItem, plainTextOnly: Bool = false) {
-        let copied = library.copy(item, plainTextOnly: plainTextOnly)
+        startCopyOnly(item, plainTextOnly: plainTextOnly)
+    }
+
+    func copyOnlyAsync(_ item: PasteItem, plainTextOnly: Bool = false) async {
+        let generation = beginPasteRequest()
+        let payload = await library.loadPastePayload(for: item, plainTextOnly: plainTextOnly)
+        guard !Task.isCancelled, generation == pasteGeneration else { return }
+        let copied = library.commitCopy(item, plainTextOnly: plainTextOnly, payload: payload)
         closePanel()
         guard copied else {
             diagnostics.warning(
@@ -1128,6 +1147,13 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             ),
             nil
         )
+    }
+
+    private func startCopyOnly(_ item: PasteItem, plainTextOnly: Bool) {
+        pendingPasteTask?.cancel()
+        pendingPasteTask = Task { @MainActor [weak self] in
+            await self?.copyOnlyAsync(item, plainTextOnly: plainTextOnly)
+        }
     }
 
     func copyRawString(_ string: String, message: String) {
@@ -1208,7 +1234,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         let activate: () -> Bool = { [weak targetApp] in
             targetApp?.activate(options: []) ?? false
         }
-        executePaste(item, plainTextOnly: plainTextOnly, targetPID: pid, activateTarget: activate)
+        startPaste(item, plainTextOnly: plainTextOnly, targetPID: pid, activateTarget: activate)
     }
 
     func executePaste(
@@ -1216,8 +1242,11 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         plainTextOnly: Bool = false,
         targetPID: pid_t?,
         activateTarget: @escaping () -> Bool
-    ) {
-        let copied = library.copy(item, plainTextOnly: plainTextOnly)
+    ) async {
+        let generation = beginPasteRequest()
+        let payload = await library.loadPastePayload(for: item, plainTextOnly: plainTextOnly)
+        guard !Task.isCancelled, generation == pasteGeneration else { return }
+        let copied = library.commitCopy(item, plainTextOnly: plainTextOnly, payload: payload)
         closePanel()
         guard copied else {
             diagnostics.warning(
@@ -1229,6 +1258,34 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             return
         }
         deliverPreparedClipboard(kind: item.kind, targetPID: targetPID, activateTarget: activateTarget)
+    }
+
+    func waitForPendingPaste() async {
+        await pendingPasteTask?.value
+        await pendingAutoPasteTask?.value
+    }
+
+    private func startPaste(
+        _ item: PasteItem,
+        plainTextOnly: Bool = false,
+        targetPID: pid_t?,
+        activateTarget: @escaping () -> Bool
+    ) {
+        pendingPasteTask?.cancel()
+        pendingPasteTask = Task { @MainActor [weak self] in
+            await self?.executePaste(
+                item,
+                plainTextOnly: plainTextOnly,
+                targetPID: targetPID,
+                activateTarget: activateTarget
+            )
+        }
+    }
+
+    private func beginPasteRequest() -> UInt64 {
+        pasteGeneration &+= 1
+        pendingAutoPasteTask?.cancel()
+        return pasteGeneration
     }
 
     private func deliverPreparedClipboard(

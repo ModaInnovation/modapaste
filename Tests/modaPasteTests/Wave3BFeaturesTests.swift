@@ -109,7 +109,7 @@ struct Wave3BFeaturesTests {
 
     @MainActor
     @Test("Fuzzy search handles 500 items in memory and falls back cleanly at 501 items")
-    func fuzzySearchBoundaryFallback() throws {
+    func fuzzySearchBoundaryFallback() async throws {
         let target = PasteItem(kind: .text, text: "PasteKeyCommandResolver", isPinned: true)
         let fillers500 = (0..<499).map { PasteItem(kind: .text, text: "filler item \($0)", isPinned: true) }
         let atLimit = [target] + fillers500
@@ -138,6 +138,7 @@ struct Wave3BFeaturesTests {
 
         library.add(extra)
         #expect(library.items.count == 501)
+        await library.waitForPendingStoreWork()
         #expect(library.searchMatches(query: "pkr", filter: .all).isEmpty)
         let sqlFallback = library.searchMatches(query: "Command", filter: .all)
         #expect(sqlFallback.map(\.item.id) == [target.id])
@@ -174,7 +175,7 @@ struct Wave3BFeaturesTests {
 
     @MainActor
     @Test("Redact & Paste uses ModaSecretRedactor without mutating stored original, and invalid JSON preserves clipboard")
-    func redactAndPasteAndInvalidJSONSafety() throws {
+    func redactAndPasteAndInvalidJSONSafety() async throws {
         let suite = "modaPaste.tests.w3b.transform.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         let (store, dir) = try makeStore("transform")
@@ -202,6 +203,7 @@ struct Wave3BFeaturesTests {
 
         let secretItem = PasteItem(kind: .text, text: payloadText)
         library.add(secretItem)
+        await library.waitForPendingStoreWork()
 
         controller.executeTransformedPaste(secretItem, transform: .redactSecrets, targetPID: nil, activateTarget: { true })
         let pasted = try #require(pb.string(forType: .string))
@@ -227,7 +229,7 @@ struct Wave3BFeaturesTests {
 
     @MainActor
     @Test("PasteStack handles FIFO/LIFO, skip, clear, privacy blocking, auto-deactivate, and sleep/lock reset")
-    func pasteStackWorkflowAndPrivacy() throws {
+    func pasteStackWorkflowAndPrivacy() async throws {
         let suite = "modaPaste.tests.w3b.stack.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         let (store, dir) = try makeStore("stack")
@@ -274,6 +276,7 @@ struct Wave3BFeaturesTests {
         #expect(controller.pasteStack.enqueue(a))
         #expect(controller.pasteStack.enqueue(b))
         controller.executePasteNextFromStack(targetPID: nil, activateTarget: { true })
+        await controller.waitForPendingPaste()
         #expect(pb.string(forType: .string) == "Second")
         #expect(controller.pasteStack.count == 1)
         controller.pasteStack.clear()

@@ -34,19 +34,10 @@ final class ClipboardLibrary: ObservableObject {
         didSet {
             guard oldValue != persistsHistory else { return }
             defaults.set(persistsHistory, forKey: Keys.persistsHistory)
-            if persistsHistory {
-                let blobPaths = items.flatMap(\.blobPaths)
-                sessionStore.copyBlobs(relativePaths: blobPaths, to: store)
-                if store.replaceAll(with: items) {
-                    sessionStore.clearAll()
-                }
-            } else {
+            if !persistsHistory {
                 mutationGeneration &+= 1
-                let blobPaths = items.flatMap(\.blobPaths)
-                store.copyBlobs(relativePaths: blobPaths, to: sessionStore)
-                defaults.removeObject(forKey: Keys.history)
-                store.clearAll()
             }
+            startPersistenceMigration(toPersistent: persistsHistory)
             libraryVersion &+= 1
             invalidateSearchCache()
         }
@@ -131,9 +122,20 @@ final class ClipboardLibrary: ObservableObject {
     var onSystemSuspend: (() -> Void)?
     var onItemsPruned: ((Set<UUID>) -> Void)?
     var onClearedAll: (() -> Void)?
+    var onPersistenceFailure: ((String) -> Void)?
+    private(set) var lastPersistenceError: String?
 
     var activeStore: HistoryStore {
-        persistsHistory ? store : sessionStore
+        storageUsesPersistentStore ? store : sessionStore
+    }
+
+    func resolvedBlobURL(for relativePath: String) -> URL? {
+        if let url = activeStore.blobURL(for: relativePath),
+           FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+        let fallback = storageUsesPersistentStore ? sessionStore : store
+        return fallback.blobURL(for: relativePath)
     }
 
     var currentLastChangeCount: Int {
@@ -175,6 +177,12 @@ final class ClipboardLibrary: ObservableObject {
     private var latestOffMainSearchID: UInt64 = 0
     /// Number of uncached search computations. Cache hits do not increment this.
     private(set) var searchComputeCount = 0
+    /// Store that currently owns readable blobs. Lags `persistsHistory` until blob copy finishes.
+    private var storageUsesPersistentStore = true
+    private var persistenceTail: Task<Void, Never> = Task {}
+    private var startupLoadTask: Task<Void, Never>?
+    private var persistenceMigrationID: UInt64 = 0
+    private(set) var isHistoryLoaded = false
 
     init(
         defaults: UserDefaults = .standard,
@@ -213,7 +221,9 @@ final class ClipboardLibrary: ObservableObject {
             pausedUntil = storedPaused ? storedUntil : nil
             isUpdatingPauseState = false
         }
-        persistsHistory = defaults.object(forKey: Keys.persistsHistory) as? Bool ?? true
+        let storedPersistsHistory = defaults.object(forKey: Keys.persistsHistory) as? Bool ?? true
+        persistsHistory = storedPersistsHistory
+        storageUsesPersistentStore = storedPersistsHistory
         capacity = min(max(defaults.object(forKey: Keys.capacity) as? Int ?? 200, 20), 500)
         filterSensitiveContent = defaults.object(forKey: Keys.filterSensitiveContent) as? Bool ?? true
         ignoreSecrets = defaults.object(forKey: Keys.ignoreSecrets) as? Bool ?? true
@@ -224,9 +234,9 @@ final class ClipboardLibrary: ObservableObject {
         }
 
         if persistsHistory {
-            LegacyHistoryMigrator.migrateIfNeeded(from: defaults, into: self.store)
-            items = self.store.loadAll()
-            trim()
+            startStartupLoad()
+        } else {
+            isHistoryLoaded = true
         }
     }
 
@@ -267,6 +277,16 @@ final class ClipboardLibrary: ObservableObject {
         while let tasks = inFlightIngestTasks.isEmpty ? nil : Array(inFlightIngestTasks.values) {
             for task in tasks { await task.value }
         }
+        await waitForPendingStoreWork()
+    }
+
+    func waitForStartupLoad() async {
+        await startupLoadTask?.value
+    }
+
+    func waitForPendingStoreWork() async {
+        await waitForStartupLoad()
+        await persistenceTail.value
     }
 
     private func startPollerTimer() {
@@ -412,11 +432,16 @@ final class ClipboardLibrary: ObservableObject {
         searchComputeCount += 1
         latestOffMainSearchID &+= 1
         let requestID = latestOffMainSearchID
+        await waitForPendingStoreWork()
+        let snapshotAfterWait = makeSearchSnapshot(query: query, filter: filter)
+        if cachedSearchKey == snapshotAfterWait.key {
+            return cachedSearchMatches
+        }
         let results = await Task.detached(priority: .userInitiated) {
-            Self.computeSearchMatches(snapshot)
+            Self.computeSearchMatches(snapshotAfterWait)
         }.value
         if requestID == latestOffMainSearchID {
-            storeSearchCache(key: snapshot.key, results: results)
+            storeSearchCache(key: snapshotAfterWait.key, results: results)
         }
         return results
     }
@@ -471,7 +496,14 @@ final class ClipboardLibrary: ObservableObject {
         let newState = !items[index].isPinned
         items[index].isPinned = newState
         if persistsHistory {
-            store.setPinned(id: item.id, isPinned: newState)
+            let store = self.store
+            let id = item.id
+            enqueueStoreWork {
+                if !store.setPinned(id: id, isPinned: newState) {
+                    return "Failed to persist pin state"
+                }
+                return nil
+            }
         }
         sortItems()
     }
@@ -479,13 +511,26 @@ final class ClipboardLibrary: ObservableObject {
     func remove(_ item: PasteItem) {
         items.removeAll { $0.id == item.id }
         if persistsHistory {
-            let removed = store.remove(id: item.id)
-            thumbnailCache.evict(paths: removed)
+            let store = self.store
+            let id = item.id
+            enqueueStoreWork { [weak self] in
+                let removed = store.remove(id: id)
+                Task { @MainActor in
+                    self?.thumbnailCache.evict(paths: removed)
+                }
+                return nil
+            }
         } else {
             let remainingRefs = Set(items.flatMap(\.blobPaths))
             let removed = item.blobPaths.filter { !remainingRefs.contains($0) }
-            sessionStore.deleteUnreferencedBlobs(relativePaths: removed, keeping: remainingRefs)
-            thumbnailCache.evict(paths: removed)
+            let sessionStore = self.sessionStore
+            enqueueStoreWork { [weak self] in
+                sessionStore.deleteUnreferencedBlobs(relativePaths: removed, keeping: remainingRefs)
+                Task { @MainActor in
+                    self?.thumbnailCache.evict(paths: removed)
+                }
+                return nil
+            }
         }
         onItemsPruned?(Set(items.map(\.id)))
     }
@@ -501,13 +546,25 @@ final class ClipboardLibrary: ObservableObject {
         let removedItems = items.filter { !$0.isPinned }
         items.removeAll { !$0.isPinned }
         if persistsHistory {
-            let removed = store.clearUnpinned()
-            thumbnailCache.evict(paths: removed)
+            let store = self.store
+            enqueueStoreWork { [weak self] in
+                let removed = store.clearUnpinned()
+                Task { @MainActor in
+                    self?.thumbnailCache.evict(paths: removed)
+                }
+                return nil
+            }
         } else {
             let remainingRefs = Set(items.flatMap(\.blobPaths))
             let removed = removedItems.flatMap(\.blobPaths).filter { !remainingRefs.contains($0) }
-            sessionStore.deleteUnreferencedBlobs(relativePaths: removed, keeping: remainingRefs)
-            thumbnailCache.evict(paths: removed)
+            let sessionStore = self.sessionStore
+            enqueueStoreWork { [weak self] in
+                sessionStore.deleteUnreferencedBlobs(relativePaths: removed, keeping: remainingRefs)
+                Task { @MainActor in
+                    self?.thumbnailCache.evict(paths: removed)
+                }
+                return nil
+            }
         }
         onItemsPruned?(Set(items.map(\.id)))
     }
@@ -516,9 +573,17 @@ final class ClipboardLibrary: ObservableObject {
         mutationGeneration &+= 1
         items.removeAll()
         if persistsHistory {
-            store.clearAll()
+            let store = self.store
+            enqueueStoreWork {
+                _ = store.clearAll()
+                return nil
+            }
         } else {
-            sessionStore.clearAll()
+            let sessionStore = self.sessionStore
+            enqueueStoreWork {
+                _ = sessionStore.clearAll()
+                return nil
+            }
         }
         thumbnailCache.evictAll()
         onClearedAll?()
@@ -538,12 +603,47 @@ final class ClipboardLibrary: ObservableObject {
         return wrote
     }
 
+    func loadPastePayload(for item: PasteItem, plainTextOnly: Bool = false) async -> PasteBlobPayload {
+        let persistentStore = store
+        let currentSessionStore = sessionStore
+        let usesPersistent = storageUsesPersistentStore
+        return await Task.detached(priority: .userInitiated) {
+            PasteItem.loadPasteBlobs(
+                for: item,
+                blobURLResolver: { path in
+                    let primary = usesPersistent ? persistentStore : currentSessionStore
+                    if let url = primary.blobURL(for: path), FileManager.default.fileExists(atPath: url.path) {
+                        return url
+                    }
+                    let fallback = usesPersistent ? currentSessionStore : persistentStore
+                    return fallback.blobURL(for: path)
+                },
+                blobReader: { path in
+                    let primary = usesPersistent ? persistentStore : currentSessionStore
+                    if let data = primary.readBlob(relativePath: path) {
+                        return data
+                    }
+                    let fallback = usesPersistent ? currentSessionStore : persistentStore
+                    return fallback.readBlob(relativePath: path)
+                },
+                plainTextOnly: plainTextOnly
+            )
+        }.value
+    }
+
     @discardableResult
-    func copy(_ item: PasteItem, plainTextOnly: Bool = false) -> Bool {
+    func copy(_ item: PasteItem, plainTextOnly: Bool = false) async -> Bool {
+        let payload = await loadPastePayload(for: item, plainTextOnly: plainTextOnly)
+        return commitCopy(item, plainTextOnly: plainTextOnly, payload: payload)
+    }
+
+    @discardableResult
+    func commitCopy(_ item: PasteItem, plainTextOnly: Bool = false, payload: PasteBlobPayload) -> Bool {
         let wrote = item.write(
             to: pasteboard,
-            blobURLResolver: activeStore.blobURL(for:),
-            plainTextOnly: plainTextOnly
+            blobURLResolver: resolvedBlobURL(for:),
+            plainTextOnly: plainTextOnly,
+            payload: payload
         )
         guard wrote else { return false }
         syncPasteboardChangeCount()
@@ -591,10 +691,15 @@ final class ClipboardLibrary: ObservableObject {
         guard !Task.isCancelled && !isPaused && mutationGeneration == generation else {
             reservation.release()
             let keepOnTarget: Set<String> = (targetStore === activeStore) ? Set(items.flatMap(\.blobPaths)) : []
-            targetStore.deleteUnreferencedBlobs(relativePaths: item.blobPaths, keeping: keepOnTarget)
+            let paths = item.blobPaths
+            await Task.detached(priority: .utility) {
+                targetStore.deleteUnreferencedBlobs(relativePaths: paths, keeping: keepOnTarget)
+            }.value
             return nil
         }
+        await migrateIngestedBlobsIfNeeded(item, from: targetStore)
         commitIngestedItem(item, writtenTo: targetStore, reservation: reservation)
+        await waitForPendingStoreWork()
         return item
     }
 
@@ -648,11 +753,15 @@ final class ClipboardLibrary: ObservableObject {
             guard !Task.isCancelled && !self.isPaused && self.mutationGeneration == generation else {
                 reservation.release()
                 let keepOnTarget: Set<String> = (targetStore === self.activeStore) ? Set(self.items.flatMap(\.blobPaths)) : []
-                targetStore.deleteUnreferencedBlobs(relativePaths: item.blobPaths, keeping: keepOnTarget)
+                let paths = item.blobPaths
+                await Task.detached(priority: .utility) {
+                    targetStore.deleteUnreferencedBlobs(relativePaths: paths, keeping: keepOnTarget)
+                }.value
                 // The change was observed; retrying would resurrect items after clear/pause/cancel.
                 self.markPollChangeCountHandled(capturedChangeCount)
                 return
             }
+            await self.migrateIngestedBlobsIfNeeded(item, from: targetStore)
             self.commitIngestedItem(item, writtenTo: targetStore, reservation: reservation)
             self.markPollChangeCountHandled(capturedChangeCount)
         }
@@ -667,54 +776,76 @@ final class ClipboardLibrary: ObservableObject {
         lastChangeCount = capturedChangeCount
     }
 
+    private func migrateIngestedBlobsIfNeeded(_ item: PasteItem, from targetStore: HistoryStore) async {
+        let currentStore = activeStore
+        guard targetStore !== currentStore else { return }
+        let paths = item.blobPaths
+        let migratedReservation = BlobReservation(store: currentStore, paths: paths)
+        await Task.detached(priority: .userInitiated) {
+            targetStore.copyBlobs(relativePaths: paths, to: currentStore)
+            migratedReservation.release()
+        }.value
+    }
+
     private func commitIngestedItem(_ item: PasteItem, writtenTo targetStore: HistoryStore, reservation: BlobReservation) {
         let currentStore = activeStore
-        if targetStore !== currentStore {
-            let migratedReservation = BlobReservation(store: currentStore, paths: item.blobPaths)
-            defer { migratedReservation.release() }
-            targetStore.copyBlobs(relativePaths: item.blobPaths, to: currentStore)
-            add(item, notifyCapture: true)
-            reservation.release()
-            if targetStore === sessionStore {
-                targetStore.deleteUnreferencedBlobs(relativePaths: item.blobPaths)
+        add(item, notifyCapture: true)
+        reservation.release()
+        if targetStore !== currentStore, targetStore === sessionStore {
+            let paths = item.blobPaths
+            enqueueStoreWork {
+                targetStore.deleteUnreferencedBlobs(relativePaths: paths)
+                return nil
             }
-        } else {
-            add(item, notifyCapture: true)
-            reservation.release()
         }
     }
 
     func add(_ item: PasteItem, notifyCapture: Bool = false) {
         guard !item.contentHash.isEmpty else { return }
-        let storedItem: PasteItem
-        if persistsHistory {
-            storedItem = store.upsert(item)
+
+        var capturedItem = item
+        if let existing = items.firstIndex(where: { $0.id == item.id || $0.contentHash == item.contentHash }) {
+            var updated = items[existing]
+            updated.lastUsedAt = max(updated.lastUsedAt, item.lastUsedAt)
+            updated.sourceApp = item.sourceApp ?? updated.sourceApp
+            updated.sourceBundleID = item.sourceBundleID ?? updated.sourceBundleID
+            updated.richBlobPath = item.richBlobPath ?? updated.richBlobPath
+            updated.imageBlobPath = item.imageBlobPath ?? updated.imageBlobPath
+            updated.thumbBlobPath = item.thumbBlobPath ?? updated.thumbBlobPath
+            updated.pixelWidth = item.pixelWidth ?? updated.pixelWidth
+            updated.pixelHeight = item.pixelHeight ?? updated.pixelHeight
+            if !item.filePaths.isEmpty { updated.filePaths = item.filePaths }
+            updated.colorHex = item.colorHex ?? updated.colorHex
+            updated.charCount = item.charCount
+            updated.isPinned = updated.isPinned || item.isPinned
+            updated.text = item.text
+            updated.kind = item.kind
+            items[existing] = updated
+            capturedItem = updated
         } else {
-            storedItem = item
+            items.append(item)
         }
 
-        var capturedItem = storedItem
-        if let existing = items.firstIndex(where: { $0.id == storedItem.id || $0.contentHash == storedItem.contentHash }) {
-            if persistsHistory {
-                items[existing] = storedItem
-            } else {
-                var updated = items[existing]
-                updated.lastUsedAt = max(updated.lastUsedAt, item.lastUsedAt)
-                updated.sourceApp = item.sourceApp ?? updated.sourceApp
-                updated.sourceBundleID = item.sourceBundleID ?? updated.sourceBundleID
-                updated.richBlobPath = item.richBlobPath ?? updated.richBlobPath
-                updated.imageBlobPath = item.imageBlobPath ?? updated.imageBlobPath
-                updated.thumbBlobPath = item.thumbBlobPath ?? updated.thumbBlobPath
-                updated.pixelWidth = item.pixelWidth ?? updated.pixelWidth
-                updated.pixelHeight = item.pixelHeight ?? updated.pixelHeight
-                if !item.filePaths.isEmpty { updated.filePaths = item.filePaths }
-                updated.colorHex = item.colorHex ?? updated.colorHex
-                updated.isPinned = updated.isPinned || item.isPinned
-                items[existing] = updated
-                capturedItem = updated
+        if persistsHistory {
+            let store = self.store
+            let capacity = self.capacity
+            enqueueStoreWork { [weak self] in
+                switch store.upsertVerified(item) {
+                case .success(let stored):
+                    Task { @MainActor in
+                        self?.applyPersistedItem(stored)
+                    }
+                    let removed = store.trim(capacity: capacity)
+                    if !removed.isEmpty {
+                        Task { @MainActor in
+                            self?.thumbnailCache.evict(paths: removed)
+                        }
+                    }
+                    return nil
+                case .failure(let error):
+                    return error.localizedDescription
+                }
             }
-        } else {
-            items.append(storedItem)
         }
 
         sortItems()
@@ -728,7 +859,14 @@ final class ClipboardLibrary: ObservableObject {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[index].lastUsedAt = date
         if persistsHistory {
-            store.touch(id: item.id, at: date)
+            let store = self.store
+            let id = item.id
+            enqueueStoreWork {
+                if !store.touch(id: id, at: date) {
+                    return "Failed to persist last-used timestamp"
+                }
+                return nil
+            }
         }
         sortItems()
     }
@@ -739,9 +877,16 @@ final class ClipboardLibrary: ObservableObject {
 
     private func trim() {
         if persistsHistory {
-            let removed = store.trim(capacity: capacity)
-            if !removed.isEmpty {
-                thumbnailCache.evict(paths: removed)
+            let store = self.store
+            let capacity = self.capacity
+            enqueueStoreWork { [weak self] in
+                let removed = store.trim(capacity: capacity)
+                if !removed.isEmpty {
+                    Task { @MainActor in
+                        self?.thumbnailCache.evict(paths: removed)
+                    }
+                }
+                return nil
             }
         }
         guard items.count > capacity else { return }
@@ -754,11 +899,98 @@ final class ClipboardLibrary: ObservableObject {
             let keptItems = pinned + recent.prefix(keepCount)
             let remainingRefs = Set(keptItems.flatMap(\.blobPaths))
             let removed = dropped.flatMap(\.blobPaths).filter { !remainingRefs.contains($0) }
-            sessionStore.deleteUnreferencedBlobs(relativePaths: removed, keeping: remainingRefs)
-            thumbnailCache.evict(paths: removed)
+            let sessionStore = self.sessionStore
+            enqueueStoreWork { [weak self] in
+                sessionStore.deleteUnreferencedBlobs(relativePaths: removed, keeping: remainingRefs)
+                Task { @MainActor in
+                    self?.thumbnailCache.evict(paths: removed)
+                }
+                return nil
+            }
         }
         items = pinned + recent.prefix(keepCount)
         onItemsPruned?(Set(items.map(\.id)))
+    }
+
+    private func startStartupLoad() {
+        let defaults = self.defaults
+        let store = self.store
+        let library = self
+        startupLoadTask = Task.detached(priority: .userInitiated) {
+            LegacyHistoryMigrator.migrateIfNeeded(from: defaults, into: store)
+            let loaded = store.loadAll()
+            await library.publishStartupItems(loaded)
+        }
+    }
+
+    private func publishStartupItems(_ loaded: [PasteItem]) {
+        var merged = loaded
+        for item in items {
+            if let index = merged.firstIndex(where: { $0.id == item.id || $0.contentHash == item.contentHash }) {
+                if item.lastUsedAt >= merged[index].lastUsedAt {
+                    merged[index] = item
+                }
+            } else {
+                merged.append(item)
+            }
+        }
+        items = merged
+        sortItems()
+        trim()
+        isHistoryLoaded = true
+        invalidateSearchCache()
+    }
+
+    private func startPersistenceMigration(toPersistent: Bool) {
+        persistenceMigrationID &+= 1
+        let migrationID = persistenceMigrationID
+        let snapshotItems = items
+        let blobPaths = snapshotItems.flatMap(\.blobPaths)
+        let persistentStore = store
+        let sessionStore = self.sessionStore
+        enqueueStoreWork { [weak self] in
+            if toPersistent {
+                sessionStore.copyBlobs(relativePaths: blobPaths, to: persistentStore)
+                guard persistentStore.replaceAll(with: snapshotItems) else {
+                    return "Failed to persist history after enabling Keep history"
+                }
+                _ = sessionStore.clearAll()
+            } else {
+                persistentStore.copyBlobs(relativePaths: blobPaths, to: sessionStore)
+                _ = persistentStore.clearAll()
+            }
+            Task { @MainActor in
+                guard let self, self.persistenceMigrationID == migrationID else { return }
+                if !toPersistent {
+                    self.defaults.removeObject(forKey: Keys.history)
+                }
+                self.storageUsesPersistentStore = toPersistent
+            }
+            return nil
+        }
+    }
+
+    private func applyPersistedItem(_ stored: PasteItem) {
+        if let index = items.firstIndex(where: { $0.id == stored.id || $0.contentHash == stored.contentHash }) {
+            items[index] = stored
+            sortItems()
+        }
+    }
+
+    private func enqueueStoreWork(_ work: @escaping @Sendable () -> String?) {
+        let previous = persistenceTail
+        let library = self
+        persistenceTail = Task.detached(priority: .utility) {
+            await previous.value
+            if let error = work() {
+                await library.reportPersistenceFailure(error)
+            }
+        }
+    }
+
+    private func reportPersistenceFailure(_ message: String) {
+        lastPersistenceError = message
+        onPersistenceFailure?(message)
     }
 
     private func invalidateSearchCache() {

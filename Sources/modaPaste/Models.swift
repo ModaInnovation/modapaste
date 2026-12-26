@@ -658,7 +658,8 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
     func write(
         to pasteboard: NSPasteboard,
         blobURLResolver: ((String) -> URL?)? = nil,
-        plainTextOnly: Bool = false
+        plainTextOnly: Bool = false,
+        payload: PasteBlobPayload? = nil
     ) -> Bool {
         switch kind {
         case .file:
@@ -677,10 +678,16 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
             return pasteboard.setString(text, forType: .string)
 
         case .image:
-            guard let imageBlobPath,
-                  let url = blobURLResolver?(imageBlobPath),
-                  let data = try? Data(contentsOf: url),
-                  !data.isEmpty else {
+            let data: Data?
+            if let payload {
+                data = payload.imageData
+            } else if let imageBlobPath,
+                      let url = blobURLResolver?(imageBlobPath) {
+                data = try? Data(contentsOf: url)
+            } else {
+                data = nil
+            }
+            guard let data, !data.isEmpty else {
                 return false
             }
             pasteboard.clearContents()
@@ -688,11 +695,17 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
 
         case .text, .link, .color:
             let richPayload: (Data, NSPasteboard.PasteboardType)?
-            if !plainTextOnly,
-               let richBlobPath,
-               let url = blobURLResolver?(richBlobPath),
-               let richData = try? Data(contentsOf: url),
-               !richData.isEmpty {
+            if let payload {
+                if let data = payload.richData, let type = payload.richPasteboardType, !data.isEmpty {
+                    richPayload = (data, type)
+                } else {
+                    richPayload = nil
+                }
+            } else if !plainTextOnly,
+                      let richBlobPath,
+                      let url = blobURLResolver?(richBlobPath),
+                      let richData = try? Data(contentsOf: url),
+                      !richData.isEmpty {
                 let ext = url.pathExtension.lowercased()
                 if ext == "rtf" {
                     richPayload = (richData, .rtf)
@@ -712,4 +725,53 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
             return ok
         }
     }
+
+    /// Reads image/RTF/HTML blobs off the caller thread. Pasteboard writes stay on MainActor.
+    nonisolated static func loadPasteBlobs(
+        for item: PasteItem,
+        blobURLResolver: @escaping @Sendable (String) -> URL?,
+        blobReader: (@Sendable (String) -> Data?)? = nil,
+        plainTextOnly: Bool
+    ) -> PasteBlobPayload {
+        func read(_ path: String) -> Data? {
+            if let blobReader {
+                return blobReader(path)
+            }
+            guard let url = blobURLResolver(path) else { return nil }
+            return try? Data(contentsOf: url)
+        }
+
+        switch item.kind {
+        case .image:
+            guard let path = item.imageBlobPath,
+                  let data = read(path),
+                  !data.isEmpty else {
+                return PasteBlobPayload()
+            }
+            return PasteBlobPayload(imageData: data)
+        case .text, .link, .color:
+            guard !plainTextOnly,
+                  let path = item.richBlobPath,
+                  let data = read(path),
+                  !data.isEmpty else {
+                return PasteBlobPayload()
+            }
+            let ext = (blobURLResolver(path)?.pathExtension ?? (path as NSString).pathExtension).lowercased()
+            if ext == "rtf" {
+                return PasteBlobPayload(richData: data, richPasteboardType: .rtf)
+            }
+            if ext == "html" {
+                return PasteBlobPayload(richData: data, richPasteboardType: .html)
+            }
+            return PasteBlobPayload()
+        case .file:
+            return PasteBlobPayload()
+        }
+    }
+}
+
+struct PasteBlobPayload: Sendable {
+    var imageData: Data? = nil
+    var richData: Data? = nil
+    var richPasteboardType: NSPasteboard.PasteboardType? = nil
 }
