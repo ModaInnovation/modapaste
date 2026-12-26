@@ -1,49 +1,188 @@
-# modaPaste
+<div align="center">
+  <img src="Resources/modaPaste.png" width="84" alt="modaPaste app icon" />
+  <h1>modaPaste</h1>
+  <p>
+    <strong>Free, open-source Paste alternative for Apple silicon Macs</strong><br />
+    Local-first clipboard history with instant fuzzy search, pinned items, live preview, Paste Stack, and one-keystroke quick paste.
+  </p>
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
+    <a href="#requirements--installation"><img src="https://img.shields.io/badge/macOS-15%2B_Apple_Silicon-black.svg" alt="macOS 15+ Apple Silicon" /></a>
+    <a href="https://modainnovation.com/downloads/modapaste"><img src="https://img.shields.io/badge/Download-macOS_App-2ea44f.svg" alt="Download modaPaste for macOS" /></a>
+    <a href="https://github.com/ModaInnovation/modapaste/actions/workflows/macos.yml"><img src="https://github.com/ModaInnovation/modapaste/actions/workflows/macos.yml/badge.svg" alt="macOS CI Status" /></a>
+  </p>
+  <p>
+    <a href="https://modainnovation.com/downloads/modapaste"><strong>Download for Mac</strong></a> ·
+    <a href="https://modainnovation.com/modapaste">Product Page</a> ·
+    <a href="https://modainnovation.com/compare/paste-alternative">Compare with Paste</a> ·
+    <a href="https://github.com/ModaInnovation/modapaste/releases/latest">Releases</a> ·
+    <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
+  </p>
+  <p>
+    <a href="#why-modapaste">Why modaPaste</a> ·
+    <a href="#key-features">Key Features</a> ·
+    <a href="#comparison">Comparison</a> ·
+    <a href="#requirements--installation">Requirements &amp; Installation</a> ·
+    <a href="#privacy--security">Privacy &amp; Security</a> ·
+    <a href="#build-from-source--license">Build from Source</a> ·
+    <a href="#part-of-the-moda-innovation-suite">Moda Suite</a>
+  </p>
+</div>
 
-<p align="center">
-  <strong>A native clipboard history for Mac</strong><br>
-  Search what you copied, pin what you reuse and paste it back with one shortcut.
-</p>
+---
 
-<p align="center">
-  <a href="https://modainnovation.com/downloads/modapaste"><strong>Download for Mac</strong></a> ·
-  <a href="https://modainnovation.com/modapaste">Website</a> ·
-  <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
-</p>
+**modaPaste** is a native Swift/SwiftUI/AppKit clipboard manager for Apple silicon Macs running **macOS 15 (Sequoia) or later**. It stays in your menu bar, opens anywhere with **`⌥⌘V`**, keeps all history strictly local on your Mac, and gives developers fast keyboard workflows—including fuzzy search, Quick Look, Paste Stack, and built-in JSON, ANSI, and secret-redaction transforms.
 
-Looking for a free, open-source **Paste alternative**? See [how modaPaste compares with Paste](https://modainnovation.com/compare/paste-alternative). It’s part of Moda, a free and open-source [Setapp alternative](https://github.com/ModaInnovation).
+## Why modaPaste
 
-modaPaste is a small, local-first clipboard manager for Apple silicon Macs running macOS 15 or later. It lives in the menu bar and opens with **⌥⌘V**.
+macOS only remembers the last thing you copied, while many third-party clipboard managers require subscriptions, sync your clipboard to the cloud, or miss everyday developer workflows:
 
-## Features
+- **Local-first by design, zero cloud sync**: Clipboard data often contains code, internal URLs, tokens, and screenshots. modaPaste stores everything on your Mac in a private SQLite database (`0600` files, `0700` directory) with no account, no cloud upload, and an optional ephemeral session mode that erases history on quit.
+- **Secret-aware privacy protection out of the box**: Automatically skips concealed/transient pasteboard items, 14 built-in password managers and keychain apps, custom ignored apps, and high-confidence secrets (API keys, PEM private keys, and JWT tokens) by default.
+- **Built for keyboard speed and developer text**: Open with `⌥⌘V`, fuzzy-search across text, filenames, color hex values, and source apps, cycle 7 type filters with `Tab`, paste immediately with `Return` or `⌘1`–`⌘9`, or transform copied text on the fly (`Format JSON`, `Strip ANSI`, `Redact & Paste`).
+- **Free and open source**: Native Apple silicon Swift app under **Apache License 2.0**—no subscription, no telemetry, and full source visibility.
 
-- Keeps recent text, links and images in a searchable history.
-- Use ↑ and ↓ to select an item, then press Return to paste it into the app you were using. The first match is selected by default.
-- Pin items that should stay at the top.
-- Pause recording before copying sensitive content.
-- Choose how much history to keep and whether to save it between launches.
-- Supports English and Simplified Chinese through the system language.
+## Key Features
 
-## Build from source
+### Five Content Types with Smart Classification
 
-modaPaste uses Swift, AppKit, SwiftUI and Sparkle 2.11.0. Use an Apple silicon Mac with Xcode 26.3 or newer and the macOS 15 SDK or later.
+modaPaste automatically classifies and deduplicates (via SHA-256 content hash) everything you copy:
 
-    bash Tests/run.sh
-    ./setup-signing.sh
-    ./build.sh
+- **Text & Rich Text**: Captures plain text (up to 1 MB) alongside RTF/HTML formatting (up to 4 MB rich payload). Detects code snippets for monospace preview and pastes either formatted (`Return`) or plain text (`⇧Return`).
+- **Links**: Recognizes `http`, `https`, `ftp`, and `mailto` links with domain summaries and one-click **Open Link**.
+- **Images**: Stores PNG, TIFF, and other image pasteboard types (up to 20 MB) off the main thread with fast thumbnails, pixel dimensions, byte size, color space badge in Quick Look, and **Save Image…** export to PNG.
+- **Files**: Tracks copied Finder file URLs with file icons, full paths, missing-file checks, file sizes, and **Reveal in Finder**.
+- **Colors**: Parses `#RGB`, `#RRGGBB`, `#RRGGBBAA`, `rgb()`/`rgba()`, and `hsl()`/`hsla()` into live swatches with one-click copy in **HEX**, **RGB**, or **HSL**.
 
-The first build creates a local signing identity. Later builds reuse the identity. The signing files go to `~/agent-output/secrets/modaPaste/build` and the app and DMG go to `~/agent-output/apps/modaPaste`. Override these paths with `MODAPASTE_SIGNING_DIR` and `MODAPASTE_OUTPUT_DIR`.
+### Instant Fuzzy Search, Filters, Preview & Quick Look
 
-The [macOS workflow](.github/workflows/macos.yml) tests and builds branch pushes and pull requests in parallel. It checks signing, packaging and version increments. Once the commit passes CI on `main`, push an increasing `vMAJOR.MINOR.PATCH` tag.
+- **Multi-term fuzzy search**: Searches content, filenames, color hex codes, source app names, bundle IDs, and item types with inline match highlighting, word-boundary / camelCase scoring, CJK subsequence and bigram matching, and automatic SQLite **FTS5** fallback for larger histories.
+- **7 category filters**: Switch between **All**, **Pinned**, **Text**, **Links**, **Images**, **Files**, and **Colors** via the filter menu or `Tab` / `⇧Tab`.
+- **Pinned items**: Pin reusable snippets (`⌘P`) to keep them at the top of the list, protect them from accidental deletion (unpin required first), and preserve them during **Clear unpinned items** or capacity trimming.
+- **Split Live Preview & Quick Look (`⌘Y`)**: Toggle the right-hand preview pane (split `720×480` or compact `400×480`), or press `⌘Y` for a full-panel Quick Look overlay with auto pretty-printed JSON, monospace code inspection, image color space (e.g. Display P3 / sRGB), and direct transform actions.
+- **Flexible panel placement**: Open centered on screen (Spotlight style, default), near the cursor, or anchored to the menu bar icon.
 
-With the repository variable `MODAPASTE_LOCAL_SIGNING=true`, sign and publish from the same commit locally. Set `MODAPASTE_OUTPUT_DIR` to the output directory and run `local-release.sh` from [`ModaInnovation/.github`](https://github.com/ModaInnovation/.github) with the tag and the previous `appcast.xml` path (use `--first` for the first release). The workflow verifies the public downloads after publication.
+### Developer Workflows: Transforms & Paste Stack
 
-For GitHub-hosted signing, remove that variable and configure `MODAPASTE_KEYCHAIN_BASE64`, `MODAPASTE_KEYCHAIN_PASSWORD`, `MODAPASTE_SIGNING_CERT_SHA256` and `SPARKLE_PRIVATE_KEY` in the `macos-release` environment. Pushing the tag then triggers automatic publication.
+- **One-keystroke text transforms** (from shortcuts, context menu, preview bar, or Quick Look):
+  - **Format JSON (`⇧⌘J`)**: Validates and pretty-prints JSON with sorted keys and unescaped slashes.
+  - **Strip ANSI (`⇧⌘A`)**: Strips terminal ANSI escape sequences before pasting.
+  - **Redact & Paste (`⇧⌘R`)**: Detects and redacts embedded secrets before copying or pasting.
+- **Paste Stack**: Queue up to 100 items and paste them sequentially in **FIFO** (First In, default) or **LIFO** (Last In) order. Press `⌥⇧⌘C` globally to start auto-queuing every copy (or press `⌥⇧⌘C` inside the panel to enqueue the selected item), then press `⌥⇧⌘V` to paste the next item. A live count badge appears in the menu bar and panel header, privacy/secret filters still apply when queuing, and the stack resets cleanly on system sleep or screen lock.
 
-The app requires an Apple silicon Mac and macOS 15 or later. Pasting into another app uses macOS accessibility input events.
+### Keyboard Shortcuts
 
-## License
+All three global shortcuts are customizable in **Settings → Clipboard** with one-click reset.
 
-Apache License 2.0
+| Action | Default Shortcut |
+| :--- | :--- |
+| Open or close clipboard history | `⌥⌘V` |
+| Toggle Paste Stack / add selected item to stack | `⌥⇧⌘C` |
+| Paste next item from Paste Stack | `⌥⇧⌘V` |
+| Move selection up / down | `↑` / `↓` or `⌃P` / `⌃N` |
+| Paste selected item into previous app | `Return` |
+| Paste selected item as plain text | `⇧Return` |
+| Quick-paste visible items 1–9 | `⌘1` – `⌘9` |
+| Copy selected item without pasting | `⌘C` |
+| Pin or unpin selected item | `⌘P` |
+| Toggle Quick Look preview | `⌘Y` (`Esc` / `⌘Y` / `Space` to close) |
+| Cycle category filters forward / backward | `Tab` / `⇧Tab` |
+| Format JSON / Strip ANSI / Redact & Paste | `⇧⌘J` / `⇧⌘A` / `⇧⌘R` |
+| Delete selected unpinned item | `⌘⌫` |
+| Clear search query, then close panel | `Esc` |
+| Open Settings | `⌘,` |
 
-Other product names are trademarks of their owners. Moda Innovation isn’t affiliated with them.
+### Native macOS Polish
+
+- **Bilingual UI**: Supports **English** and **简体中文** (Follow System or manual switch in **Settings → General**), plus **Appearance** (System / Light / Dark) and **Launch at Login**.
+- **Power-safe polling**: Automatically suspends clipboard polling on system sleep, screen sleep, and screen lock, then syncs immediately on wake/unlock.
+
+## Comparison
+
+Objective comparison of **modaPaste** alongside **Paste** and **Maccy**:
+
+| Feature | modaPaste | Paste | Maccy |
+| :--- | :--- | :--- | :--- |
+| **Pricing & License** | Free, open source (**Apache 2.0**) | Paid subscription (monthly/annual/lifetime) or Setapp (closed source) | Free, open source (**MIT License**; paid Mac App Store version available to support development) |
+| **Storage & Sync** | 100% local SQLite + blobs on Mac; zero cloud sync; optional ephemeral session mode | Local + iCloud sync across Mac, iPhone, and iPad | 100% local on Mac; no cloud sync |
+| **Content Types** | Text (plain + RTF/HTML), links, images, files, colors (HEX/RGB/HSL) | Text, links, images, files, colors | Text, images, files |
+| **Search & Organization** | Multi-term fuzzy search + SQLite FTS5, 7 type filters (`Tab`), pinned items, split preview & Quick Look (`⌘Y`) | Keyword search, filters, visual cards, named Pinboards (multiple collections) | Exact, fuzzy, regex, and mixed search modes; pinned items with custom shortcuts; compact list + preview popover |
+| **Queue & Transforms** | Paste Stack (FIFO/LIFO) + Format JSON (`⇧⌘J`), Strip ANSI (`⇧⌘A`), Redact & Paste (`⇧⌘R`) | Paste Stack + plain-text paste | Plain-text paste + macOS Shortcuts integration |
+| **Privacy Controls** | 14 default password managers + custom ignored apps, concealed/transient markers, default-on API key/JWT/PEM filter, 15-min or indefinite pause | Ignored apps and sensitive-data rules | Respects password manager concealed/transient markers, custom ignored apps & pasteboard types, pause recording |
+| **Platform** | macOS 15 (Sequoia)+, Apple Silicon (native Swift/SwiftUI/AppKit) | macOS 14+, Apple Silicon & Intel (+ iOS/iPadOS) | macOS 14 (Sonoma)+, Apple Silicon & Intel |
+
+Need iCloud sync across iPhone/iPad or multiple named Pinboards? **Paste** is designed for that workflow. Need Intel Mac or macOS 14 support, or an ultra-minimal menu list with regex search? **Maccy** is a great MIT-licensed option. Want a free, Apache 2.0 local-first clipboard manager for Apple silicon Macs with split preview, Quick Look, Paste Stack, developer text transforms, and default-on secret filtering? **modaPaste** is built for that workflow. See the full [modaPaste vs. Paste comparison](https://modainnovation.com/compare/paste-alternative).
+
+## Requirements & Installation
+
+### Requirements
+
+- **macOS 15 (Sequoia) or later**
+- **Apple Silicon** (M1 or newer)
+
+### Standalone Download
+
+1. Download the latest release from the [modaPaste Download Page](https://modainnovation.com/downloads/modapaste) ([direct DMG](https://modainnovation.com/modapaste/download)) or [GitHub Releases](https://github.com/ModaInnovation/modapaste/releases/latest).
+2. Open the `.dmg` and drag **modaPaste** into **Applications**.
+3. Launch **modaPaste** from **Applications** and press **`⌥⌘V`** to open your clipboard history.
+
+### Install via Moda Hub
+
+Want one place to install and update all Moda apps? Download [Moda Hub](https://modainnovation.com/modahub/download) or browse all releases at [modainnovation.com/downloads](https://modainnovation.com/downloads).
+
+### Auto-Paste Permission (Optional)
+
+- **Works without extra permissions**: Recording history, searching, previewing, and copying selected items work immediately—press `Return` to copy and `⌘V` to paste.
+- **Direct auto-paste**: Grant macOS Accessibility / input event permission during onboarding or in **Settings → Clipboard → Auto-paste into the previous app** so pressing `Return` or `⌘1`–`⌘9` pastes directly into your active app.
+
+## Privacy & Security
+
+- **100% local, zero telemetry**: No accounts, no cloud sync, and no analytics. Persistent history is stored only on your Mac at `~/Library/Application Support/modaPaste/` (`history.sqlite`, `blobs/`, and `thumbs/`) with owner-only permissions (`0700` directories, `0600` files).
+- **Ephemeral session mode & secure delete**: Turn off **Keep history between launches** in **Settings → Clipboard** to run in an in-memory SQLite database with an ephemeral temporary session directory that is erased on quit. Clearing history uses SQLite `PRAGMA secure_delete = ON` and `PRAGMA wal_checkpoint(TRUNCATE)`. History capacity defaults to **200 items** (configurable: `50`, `100`, `200`, or `500`).
+- **Built-in password manager & pasteboard filtering** (on by default): Automatically skips standard concealed/transient/auto-generated pasteboard markers (`org.nspasteboard.ConcealedType`, `TransientType`, `AutoGeneratedType`, etc.) and **14 default protected apps** (Apple Passwords, Keychain Access, 1Password, 1Password Nightly, 1Password 7, Bitwarden, KeePassXC, Strongbox, Proton Pass, NordPass, Yubico Authenticator, LastPass, Dashlane, and Enpass), plus any **custom ignored apps** you add.
+- **Default-on API key & secret filter**: Automatically skips high-confidence secrets on copy—PEM private keys, Stripe (`sk_live_`/`sk_test_`), Anthropic (`sk-ant-`), OpenAI (`sk-proj-`/`sk-svcacct-`/`sk-`), OpenRouter (`sk-or-v1-`), GitHub (`ghp_`/`github_pat_`), AWS (`AKIA...`), Google (`AIza...`), Hugging Face (`hf_`), npm (`npm_`), Slack (`xox*`), and JWT tokens. Toggleable in **Settings → Clipboard**.
+- **Timed or manual pause**: Right-click the menu bar icon to **Pause for 15 minutes** (auto-resumes) or **Pause until resumed**.
+- **Privacy-first diagnostics & optional updates**: Local diagnostic exports contain only aggregate counts and configuration flags—never clipboard text, images, source apps, or file paths. The only network activity is optional signed **Sparkle** update checking (`SUEnableSystemProfiling` disabled), which can be turned off in **Settings → Updates**.
+
+## Build from Source & License
+
+### Build Locally
+
+Requires an **Apple Silicon Mac** running **macOS 15 or later** with **Swift 6.0 / Xcode developer tools** installed.
+
+```bash
+git clone https://github.com/ModaInnovation/modapaste.git
+cd modapaste
+
+# Run the test suite
+bash Tests/run.sh
+
+# Build the release binary
+swift build -c release
+```
+
+### Contributing
+
+Bug reports and pull requests are welcome on [GitHub](https://github.com/ModaInnovation/modapaste).
+
+### License
+
+Licensed under the [Apache License 2.0](LICENSE).
+
+## Part of the Moda Innovation Suite
+
+**modaPaste** is part of [Moda Innovation](https://modainnovation.com) — a free, open-source suite of native Apple Silicon macOS utilities, installable individually or together via [Moda Hub](https://modainnovation.com/modahub/download).
+
+| App | What it does | Links |
+| :--- | :--- | :--- |
+| **modaPaste** | Local-first clipboard manager with fuzzy search, pinned items, Paste Stack, and quick paste | [Website](https://modainnovation.com/modapaste) · [GitHub](https://github.com/ModaInnovation/modapaste) |
+| **modaBar** | Menu bar icon manager with search, notch support, and multi-display handling | [Website](https://modainnovation.com/modabar) · [GitHub](https://github.com/ModaInnovation/modabar) |
+| **modaShot** | Native screenshot, scrolling capture, annotation, OCR, GIF, and screen recording tool | [Website](https://modainnovation.com/modashot) · [GitHub](https://github.com/ModaInnovation/modashot) |
+| **modaTile** | Window manager with drag snapping, keyboard shortcuts, custom layouts, and window groups | [Website](https://modainnovation.com/modatile) · [GitHub](https://github.com/ModaInnovation/modatile) |
+| **modaNitor** | Mac system monitor that explains why your Mac is slow, won't sleep, or lacks power | [Website](https://modainnovation.com/modanitor) · [GitHub](https://github.com/ModaInnovation/modanitor) |
+| **modaClean** | Developer & AI coding disk cleaner, folder size map, and related-file app uninstaller | [Website](https://modainnovation.com/modaclean) · [GitHub](https://github.com/ModaInnovation/modaclean) |
+| **Moda Hub** | Unified installer and updater for the Moda suite | [Downloads](https://modainnovation.com/downloads) |
+
+---
+
+<sub>Other product names are trademarks of their respective owners. Moda Innovation is not affiliated with them.</sub>
