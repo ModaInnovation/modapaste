@@ -300,7 +300,8 @@ struct Wave3BFeaturesTests {
     func quickLookAndModaKit060() async throws {
         // Key resolution
         #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_ANSI_Y), modifiers: [.command], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0) == .toggleQuickLook)
-        #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_Space), modifiers: [], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0, isQuickLookPresented: false) == nil)
+        #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_Space), modifiers: [], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0, isSearching: true) == nil)
+        #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_Space), modifiers: [], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0) == .toggleQuickLook)
         #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_Space), modifiers: [], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0, isQuickLookPresented: true) == .dismissQuickLook)
         #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_Escape), modifiers: [], hasMarkedText: false, hasQuery: true, itemCount: 1, selectedIndex: 0, isQuickLookPresented: true) == .dismissQuickLook)
         #expect(PasteKeyCommandResolver.resolve(keyCode: UInt16(kVK_ANSI_Y), modifiers: [.command], hasMarkedText: false, hasQuery: false, itemCount: 1, selectedIndex: 0, isQuickLookPresented: true) == .dismissQuickLook)
@@ -546,9 +547,9 @@ struct Wave3BFeaturesTests {
         let controller = PasteController(library: library, hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: NoopHotKeyBackend()), defaults: defaults, postEventPreflight: { false }, toastPresenter: { _, _ in })
 
         controller.toggleQuickLook(for: item)
-        let tickBefore = controller.searchFocusRequestTick
+        let tickBefore = controller.panelShownTick
         controller.dismissQuickLook()
-        #expect(controller.searchFocusRequestTick == tickBefore)
+        #expect(controller.panelShownTick == tickBefore)
 
         controller.toggleQuickLook(for: item)
         library.clearAll()

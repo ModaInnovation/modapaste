@@ -154,6 +154,7 @@ enum PasteFilter: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum PanelPlacementPreference: String, CaseIterable, Identifiable, Sendable {
+    case bottom
     case center
     case cursor
     case menuBar
@@ -164,6 +165,7 @@ enum PanelPlacementPreference: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
+        case .bottom: tr("屏幕底部", "Bottom of screen")
         case .center: tr("屏幕居中", "Center of screen")
         case .cursor: tr("跟随光标附近", "Near cursor")
         case .menuBar: tr("锚定菜单栏", "Anchored to menu bar")
@@ -178,6 +180,8 @@ enum PanelInvocationSource: Equatable, Sendable {
 
 enum PanelPlacementCalculator {
     static let spotlightTopFraction: CGFloat = 0.22
+    static let shelfHeight: CGFloat = 316
+    static let quickLookMaxSize = CGSize(width: 960, height: 720)
 
     static func frame(
         size: CGSize,
@@ -195,8 +199,17 @@ enum PanelPlacementCalculator {
             height: min(size.height, maxHeight)
         )
 
-        let effectivePreference: PanelPlacementPreference = invocation == .menuBar ? .menuBar : preference
+        // 底部是一种独立布局，从菜单栏图标打开时也保持一致。
+        let effectivePreference: PanelPlacementPreference =
+            invocation == .menuBar && preference != .bottom ? .menuBar : preference
         switch effectivePreference {
+        case .bottom:
+            return CGRect(
+                x: visibleFrame.minX + padding,
+                y: visibleFrame.minY + padding,
+                width: maxWidth,
+                height: min(shelfHeight, maxHeight)
+            )
         case .menuBar:
             if let statusItemFrame {
                 return ModaPanelPlacement.anchoredFrame(
@@ -220,6 +233,20 @@ enum PanelPlacementCalculator {
         case .center:
             return spotlightCenteredFrame(size: clampedSize, in: visibleFrame, padding: padding)
         }
+    }
+
+    /// 底部面板上方留有足够空间时，预览放在其上方，否则居中显示。
+    static func quickLookFrame(visibleFrame: CGRect, shelf: CGRect?, padding: CGFloat = 10) -> CGRect {
+        var area = visibleFrame
+        if let shelf, visibleFrame.maxY - shelf.maxY >= 320 {
+            area.origin.y = shelf.maxY
+            area.size.height = visibleFrame.maxY - shelf.maxY
+        }
+        let size = CGSize(
+            width: min(quickLookMaxSize.width, area.width - padding * 2),
+            height: min(quickLookMaxSize.height, area.height - padding * 2)
+        )
+        return ModaPanelPlacement.centeredFrame(size: size, in: area, padding: padding)
     }
 
     static func spotlightCenteredFrame(
@@ -259,6 +286,22 @@ enum PasteKeyAction: Equatable, Sendable {
 }
 
 enum PasteKeyCommandResolver {
+    /// 选中状态下直接输入文字即进入搜索；已有搜索词时退格也回到输入框。
+    static func startsSearch(
+        keyCode: UInt16,
+        characters: String?,
+        modifiers: NSEvent.ModifierFlags,
+        hasQuery: Bool
+    ) -> Bool {
+        guard modifiers.isDisjoint(with: [.command, .control]) else { return false }
+        if keyCode == UInt16(kVK_Delete) { return hasQuery }
+        guard let scalar = characters?.unicodeScalars.first else { return false }
+        // 0xF700–0xF8FF 是系统为方向键和功能键保留的区段。
+        return !CharacterSet.whitespacesAndNewlines.contains(scalar)
+            && !CharacterSet.controlCharacters.contains(scalar)
+            && !(0xF700...0xF8FF).contains(scalar.value)
+    }
+
     static let relevantModifierMask: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
 
     static let digitKeyCodes: [UInt16: Int] = [
@@ -282,6 +325,8 @@ enum PasteKeyCommandResolver {
         selectedIndex: Int?,
         searchFieldHasTextSelection: Bool = false,
         isQuickLookPresented: Bool = false,
+        isSearching: Bool = false,
+        isShelf: Bool = false,
         togglePasteStackCombo: KeyCombo? = PasteHotKeyAction.defaultTogglePasteStackCombo,
         pasteNextFromStackCombo: KeyCombo? = PasteHotKeyAction.defaultPasteNextFromStackCombo
     ) -> PasteKeyAction? {
@@ -299,7 +344,10 @@ enum PasteKeyCommandResolver {
         }
 
         if keyCode == UInt16(kVK_Space), modifiers.isEmpty {
-            return isQuickLookPresented ? .dismissQuickLook : nil
+            if isQuickLookPresented {
+                return .dismissQuickLook
+            }
+            return itemCount > 0 && !isSearching ? .toggleQuickLook : nil
         }
 
         if modifiers == [.command], keyCode == UInt16(kVK_ANSI_Y) {
@@ -326,7 +374,10 @@ enum PasteKeyCommandResolver {
             }
         }
 
+        // 列表布局中正在输入时，左右键留给输入框移动光标。
+        let sideArrows = modifiers.isEmpty && (isShelf || !isSearching)
         let isUp = (keyCode == UInt16(kVK_UpArrow) && modifiers.isEmpty)
+            || (keyCode == UInt16(kVK_LeftArrow) && sideArrows)
             || (keyCode == UInt16(kVK_ANSI_P) && modifiers == [.control])
         if isUp {
             guard itemCount > 0 else { return nil }
@@ -335,6 +386,7 @@ enum PasteKeyCommandResolver {
         }
 
         let isDown = (keyCode == UInt16(kVK_DownArrow) && modifiers.isEmpty)
+            || (keyCode == UInt16(kVK_RightArrow) && sideArrows)
             || (keyCode == UInt16(kVK_ANSI_N) && modifiers == [.control])
         if isDown {
             guard itemCount > 0 else { return nil }

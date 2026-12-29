@@ -304,6 +304,44 @@ struct HUDKeyboardAndFlowTests {
         #expect(nearCorner.maxY <= visible.maxY - 10)
     }
 
+    @Test("Bottom shelf spans the screen from both entry points and keeps Quick Look above it")
+    func bottomShelfPlacement() {
+        let visible = CGRect(x: 1512, y: 230, width: 1128, height: 752)
+        for source in [PanelInvocationSource.hotkey, .menuBar] {
+            let shelf = PanelPlacementCalculator.frame(
+                size: CGSize(width: 720, height: 480), visibleFrame: visible, invocation: source, preference: .bottom,
+                statusItemFrame: CGRect(x: 1600, y: 982, width: 24, height: 24), cursorLocation: .zero
+            )
+            #expect(shelf == CGRect(x: 1522, y: 240, width: 1108, height: 316))
+            let preview = PanelPlacementCalculator.quickLookFrame(visibleFrame: visible, shelf: shelf)
+            #expect(preview.minY >= shelf.maxY && visible.contains(preview))
+        }
+        // Too little room above the shelf: use the whole screen instead of a sliver.
+        let short = CGRect(x: 0, y: 0, width: 1024, height: 600)
+        let preview = PanelPlacementCalculator.quickLookFrame(visibleFrame: short, shelf: CGRect(x: 10, y: 10, width: 1004, height: 316))
+        #expect(preview.height == 580 && short.contains(preview))
+    }
+
+    @Test("Typing starts a search, side arrows move selection unless the list search field needs them")
+    func selectionFirstKeyboardFlow() {
+        func starts(_ code: Int, _ text: String?, _ modifiers: NSEvent.ModifierFlags = [], hasQuery: Bool = false) -> Bool {
+            PasteKeyCommandResolver.startsSearch(keyCode: UInt16(code), characters: text, modifiers: modifiers, hasQuery: hasQuery)
+        }
+        #expect(starts(kVK_ANSI_A, "a") && starts(kVK_ANSI_A, "A", [.shift]) && starts(kVK_ANSI_1, "1"))
+        #expect(!starts(kVK_ANSI_A, "a", [.command]) && !starts(kVK_ANSI_A, "a", [.control]))
+        #expect(!starts(kVK_Space, " ") && !starts(kVK_Tab, "\t") && !starts(kVK_LeftArrow, "\u{F702}") && !starts(kVK_F5, "\u{F708}"))
+        #expect(!starts(kVK_Delete, "\u{7F}") && starts(kVK_Delete, "\u{7F}", hasQuery: true))
+
+        func resolve(_ code: Int, searching: Bool, shelf: Bool) -> PasteKeyAction? {
+            PasteKeyCommandResolver.resolve(keyCode: UInt16(code), modifiers: [], hasMarkedText: false, hasQuery: searching,
+                                            itemCount: 3, selectedIndex: 0, isSearching: searching, isShelf: shelf)
+        }
+        #expect(resolve(kVK_RightArrow, searching: false, shelf: true) == .moveSelection(1))
+        #expect(resolve(kVK_LeftArrow, searching: true, shelf: true) == .moveSelection(2))
+        #expect(resolve(kVK_RightArrow, searching: false, shelf: false) == .moveSelection(1))
+        #expect(resolve(kVK_RightArrow, searching: true, shelf: false) == nil)
+    }
+
     // MARK: - Onboarding Legacy Auto-Skip
 
     @Test("Onboarding skips automatically for returning users with history or legacy prefs")

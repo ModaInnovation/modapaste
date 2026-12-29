@@ -20,6 +20,10 @@ final class PastePanel: ModaFloatingPanel {
     var keyEventHandler: ((NSEvent) -> Bool)?
     private var keyMonitor: Any?
     private var isTrackingMenu = false
+    /// 焦点暂时交给预览窗口，期间面板不因失去焦点而收起，也不抢回焦点。
+    var isPreviewing = false {
+        didSet { dismissOnResignKey = !isPreviewing }
+    }
 
     init<Content: View>(contentSize: CGSize, @ViewBuilder content: () -> Content) {
         super.init(
@@ -63,19 +67,12 @@ final class PastePanel: ModaFloatingPanel {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.isTrackingMenu = false
-            self.dismissOnResignKey = true
+            self.dismissOnResignKey = !self.isPreviewing
             self.dismissOnOutsideClick = true
-            if self.isVisible {
+            if self.isVisible, !self.isPreviewing {
                 self.makeKey()
             }
         }
-    }
-
-    override func resignKey() {
-        guard !isTrackingMenu else {
-            return
-        }
-        super.resignKey()
     }
 
     /// 应用在面板打开时并不处于激活状态，编辑快捷键由面板直接交给当前输入框。
@@ -106,7 +103,53 @@ final class PastePanel: ModaFloatingPanel {
 
     func presentPanel() {
         show(makeKey: true)
+        endSearch()
         startKeyMonitorIfNeeded()
+    }
+
+    var isSearching: Bool {
+        (firstResponder as? NSTextView)?.isFieldEditor == true
+    }
+
+    /// 同步切换焦点，让触发搜索的那次按键直接进入输入框，中文输入法也能收到首个字母。
+    func beginSearch() {
+        guard !isSearching, let field = contentView.flatMap(Self.searchField(in:)) else { return }
+        makeFirstResponder(field)
+        field.currentEditor()?.selectedRange = NSRange(location: field.stringValue.utf16.count, length: 0)
+    }
+
+    func endSearch() {
+        makeFirstResponder(nil)
+    }
+
+    private static func searchField(in view: NSView) -> NSTextField? {
+        if let field = view as? NSTextField, field.isEditable { return field }
+        return view.subviews.lazy.compactMap(searchField(in:)).first
+    }
+
+    /// 普通鼠标滚轮只有纵向滚动，在横向卡片上转成左右滚动。
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .scrollWheel, !event.hasPreciseScrollingDeltas, event.scrollingDeltaX == 0,
+           let scrollView = contentView?.hitTest(event.locationInWindow)?.enclosingScrollView,
+           let document = scrollView.documentView,
+           document.frame.width > scrollView.contentSize.width,
+           document.frame.height <= scrollView.contentSize.height,
+           let copy = event.cgEvent?.copy() {
+            for (vertical, horizontal) in [
+                (CGEventField.scrollWheelEventDeltaAxis1, CGEventField.scrollWheelEventDeltaAxis2),
+                (.scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2),
+                (.scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis2),
+            ] {
+                let value = event.cgEvent?.getIntegerValueField(vertical) ?? 0
+                copy.setIntegerValueField(horizontal, value: value)
+                copy.setIntegerValueField(vertical, value: 0)
+            }
+            if let horizontal = NSEvent(cgEvent: copy) {
+                scrollView.scrollWheel(with: horizontal)
+                return
+            }
+        }
+        super.sendEvent(event)
     }
 
     override func orderOut(_ sender: Any?) {
@@ -175,7 +218,12 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
     @Published private(set) var displayedMatchesRevision: UInt64 = 0
     @Published var selectedID: UUID?
-    @Published private(set) var quickLookItemID: UUID?
+    @Published private(set) var quickLookItemID: UUID? {
+        didSet {
+            guard (oldValue == nil) != (quickLookItemID == nil) else { return }
+            updateQuickLookPanel()
+        }
+    }
     @Published var settingsPage: SettingsPage = .clipboard
     @Published var permissionBannerDismissed = false
     @Published private(set) var pasteAccess: Bool
@@ -189,18 +237,20 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     @Published var showPreview: Bool {
         didSet {
             defaults.set(showPreview, forKey: Self.showPreviewKey)
-            if let panel, panel.isVisible {
+            if let panel, panel.isVisible, !usesShelf {
                 resizePanel(panel, animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
             }
         }
     }
     @Published private(set) var lastKeyboardNavigationTick: Int = 0
-    @Published private(set) var searchFocusRequestTick: Int = 0
+    @Published private(set) var panelShownTick: Int = 0
     @Published private(set) var searchScrollTick: Int = 0
 
     var pasteAccessStatus: ModaPermissionStatus {
         permissionMonitor.status(for: .postEvent)
     }
+
+    var usesShelf: Bool { panelPlacement == .bottom }
 
     var preferredPanelSize: CGSize {
         showPreview ? PastePanel.splitSize : PastePanel.compactSize
@@ -228,6 +278,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
     private var status: NSStatusItem?
     private var panel: PastePanel?
+    private var quickLookPanel: PastePanel?
     private var settings: ModaSettingsWindow?
     private var onboardingWindow: NSWindow?
     private var targetApp: NSRunningApplication?
@@ -291,7 +342,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
            let parsed = PanelPlacementPreference(rawValue: stored) {
             self.panelPlacement = parsed
         } else {
-            self.panelPlacement = .center
+            self.panelPlacement = .bottom
         }
         self.showPreview = defaults.object(forKey: Self.showPreviewKey) as? Bool ?? true
 
@@ -597,7 +648,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         quickLookItemID = nil
         scheduleSearch(immediate: true)
         selectedID = currentMatches().first?.id ?? library.items.first?.id
-        searchFocusRequestTick &+= 1
+        panelShownTick &+= 1
         position(panel, source: source)
         panel.presentPanel()
     }
@@ -731,8 +782,22 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             modifiers: event.modifierFlags,
             hasMarkedText: hasMarkedText,
             searchFieldHasTextSelection: hasTextSelection,
+            isSearching: panel?.isSearching ?? false,
             isRepeat: event.isARepeat
-        )
+        ) || beginSearchIfTyping(event)
+    }
+
+    /// 只切换焦点，按键本身仍交给输入框处理。
+    private func beginSearchIfTyping(_ event: NSEvent) -> Bool {
+        if !isQuickLookPresented, PasteKeyCommandResolver.startsSearch(
+            keyCode: event.keyCode,
+            characters: event.charactersIgnoringModifiers,
+            modifiers: event.modifierFlags,
+            hasQuery: !query.isEmpty
+        ) {
+            panel?.beginSearch()
+        }
+        return false
     }
 
     @discardableResult
@@ -741,6 +806,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         modifiers: NSEvent.ModifierFlags,
         hasMarkedText: Bool,
         searchFieldHasTextSelection: Bool = false,
+        isSearching: Bool = false,
         isRepeat: Bool = false
     ) -> Bool {
         syncQuickLookState()
@@ -755,6 +821,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             selectedIndex: currentIndex,
             searchFieldHasTextSelection: searchFieldHasTextSelection,
             isQuickLookPresented: isQuickLookPresented,
+            isSearching: isSearching,
+            isShelf: usesShelf,
             togglePasteStackCombo: hotKeys.bindings[.togglePasteStack],
             pasteNextFromStackCombo: hotKeys.bindings[.pasteNextFromStack]
         ) else {
@@ -773,6 +841,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         case .moveSelection(let nextIndex):
             guard results.indices.contains(nextIndex) else { return false }
             selectedID = results[nextIndex].id
+            panel?.endSearch()
             if isQuickLookPresented {
                 quickLookItemID = results[nextIndex].id
             }
@@ -809,13 +878,18 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         case .cycleFilter(let forward):
             filter = filter.cycled(forward: forward)
         case .clearQuery:
-            query = ""
+            clearSearch()
         case .closePanel:
             closePanel()
         case .openSettings:
             showSettings()
         }
         return true
+    }
+
+    func clearSearch() {
+        query = ""
+        panel?.endSearch()
     }
 
     func togglePin(_ item: PasteItem) {
@@ -1478,6 +1552,54 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         }
         self.panel = panel
         return panel
+    }
+
+    /// 预览使用独立窗口，底部面板高度有限，放在面板内看不清大图。
+    private func updateQuickLookPanel() {
+        guard quickLookItemID != nil else {
+            if let panel, panel.isVisible { panel.makeKey() }
+            panel?.isPreviewing = false
+            quickLookPanel?.dismiss()
+            return
+        }
+        guard let panel, panel.isVisible,
+              let screen = ModaFloatingPanel.activeScreen(for: CGPoint(x: panel.frame.midX, y: panel.frame.midY))
+        else { return }
+        let preview = quickLookPanel ?? makeQuickLookPanel()
+        quickLookPanel = preview
+        preview.setFrame(
+            PanelPlacementCalculator.quickLookFrame(
+                visibleFrame: screen.visibleFrame,
+                shelf: usesShelf ? panel.frame : nil
+            ),
+            display: true
+        )
+        panel.isPreviewing = true
+        preview.presentPanel()
+    }
+
+    private func makeQuickLookPanel() -> PastePanel {
+        let preview = PastePanel(contentSize: PanelPlacementCalculator.quickLookMaxSize) {
+            PastePanelQuickLookHost(controller: self, library: library)
+                .appLocale()
+                .modaAppearance()
+        }
+        preview.keyEventHandler = { [weak self] event in
+            self?.handleKeyEvent(event) ?? false
+        }
+        // 点回面板只收起预览；切到其他应用时连同面板一起收起。
+        preview.onDismiss = { [weak self] in
+            guard let self, self.quickLookItemID != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.panel?.isKeyWindow == true {
+                    self.dismissQuickLook()
+                } else {
+                    self.closePanel()
+                }
+            }
+        }
+        return preview
     }
 
     private func statusButtonScreenFrame() -> CGRect? {

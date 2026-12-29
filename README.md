@@ -59,8 +59,9 @@ modaPaste automatically classifies and deduplicates (via SHA-256 content hash) e
 - **Multi-term fuzzy search**: Searches content, filenames, color hex codes, source app names, bundle IDs, and item types with inline match highlighting, word-boundary / camelCase scoring, CJK subsequence and bigram matching, and automatic SQLite **FTS5** fallback for larger histories.
 - **7 category filters**: Switch between **All**, **Pinned**, **Text**, **Links**, **Images**, **Files**, and **Colors** via the filter menu or `Tab` / `⇧Tab`.
 - **Pinned items**: Pin reusable snippets (`⌘P`) to keep them at the top of the list, protect them from accidental deletion (unpin required first), and preserve them during **Clear unpinned items** or capacity trimming.
-- **Split Live Preview & Quick Look (`⌘Y`)**: Toggle the right-hand preview pane (split `720×480` or compact `400×480`), or press `⌘Y` for a full-panel Quick Look overlay with auto pretty-printed JSON, monospace code inspection, image color space (e.g. Display P3 / sRGB), and direct transform actions.
-- **Flexible panel placement**: Open centered on screen (Spotlight style, default), near the cursor, or anchored to the menu bar icon.
+- **Quick Look (`Space`)**: Press `Space` (or `⌘Y`) on the selected item for a large preview window with auto pretty-printed JSON, monospace code inspection, image color space (e.g. Display P3 / sRGB), and direct transform actions.
+- **Bottom shelf or list**: Browse history as a row of cards along the bottom of the screen (default), or switch to the list layout centered on screen, near the cursor, or anchored to the menu bar icon, with an optional live preview pane.
+- **Selection first**: The latest item is selected as soon as the panel opens. Use the arrow keys, `Return`, or `Space` right away, and just start typing to search.
 
 ### Developer Workflows: Transforms & Paste Stack
 
@@ -79,13 +80,14 @@ All three global shortcuts are customizable in **Settings → Clipboard** with o
 | Open or close clipboard history | `⌥⌘V` |
 | Toggle Paste Stack / add selected item to stack | `⌥⇧⌘C` |
 | Paste next item from Paste Stack | `⌥⇧⌘V` |
-| Move selection up / down | `↑` / `↓` or `⌃P` / `⌃N` |
+| Move selection | `←` / `→`, `↑` / `↓`, or `⌃P` / `⌃N` |
 | Paste selected item into previous app | `Return` |
 | Paste selected item as plain text | `⇧Return` |
 | Quick-paste visible items 1–9 | `⌘1` – `⌘9` |
 | Copy selected item without pasting | `⌘C` |
 | Pin or unpin selected item | `⌘P` |
-| Toggle Quick Look preview | `⌘Y` (`Esc` / `⌘Y` / `Space` to close) |
+| Toggle Quick Look preview | `Space` or `⌘Y` (`Esc` also closes) |
+| Search | Just start typing |
 | Cycle category filters forward / backward | `Tab` / `⇧Tab` |
 | Format JSON / Strip ANSI / Redact & Paste | `⇧⌘J` / `⇧⌘A` / `⇧⌘R` |
 | Delete selected unpinned item | `⌘⌫` |
