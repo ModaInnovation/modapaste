@@ -140,22 +140,27 @@ private struct ClipboardPreferences: View {
             ModaSettingRow(
                 tr("面板位置", "Panel placement"),
                 "macwindow.on.rectangle",
-                detail: tr("仅用于快捷键；点菜单栏图标时始终在图标下方。",
-                           "Applies to the shortcut. The menu bar icon always opens it below itself.")
+                detail: controller.usesShelf
+                    ? tr("以卡片横排显示，快捷键和菜单栏图标都在底部打开。",
+                         "Shows items as a row of cards, from both the shortcut and the menu bar icon.")
+                    : tr("仅用于快捷键；点菜单栏图标时始终在图标下方。",
+                         "Applies to the shortcut. The menu bar icon always opens it below itself.")
             ) {
                 ModaMenuPicker(tr("面板位置", "Panel placement"), selection: $controller.panelPlacement, options: Array(PanelPlacementPreference.allCases)) { $0.title }
             }
             ModaSettingsDivider()
-            ModaSettingRow(
-                tr("显示预览栏", "Show preview pane"),
-                "sidebar.right",
-                detail: tr("在面板右侧实时预览选中项的完整内容与详情。",
-                           "Shows the full content of the selected item on the right.")
-            ) {
-                Toggle(tr("显示预览栏", "Show preview pane"), isOn: $controller.showPreview)
-                    .labelsHidden()
+            if !controller.usesShelf {
+                ModaSettingRow(
+                    tr("显示预览栏", "Show preview pane"),
+                    "sidebar.right",
+                    detail: tr("在面板右侧实时预览选中项的完整内容与详情。",
+                               "Shows the full content of the selected item on the right.")
+                ) {
+                    Toggle(tr("显示预览栏", "Show preview pane"), isOn: $controller.showPreview)
+                        .labelsHidden()
+                }
+                ModaSettingsDivider()
             }
-            ModaSettingsDivider()
             ModaPermissionRow(
                 tr("自动粘贴到原应用", "Auto-paste into the previous app"),
                 kind: .postEvent,

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ModaAppCore
 import ModaDesign
 import ModaHotKey
@@ -9,7 +10,6 @@ import SwiftUI
 @MainActor
 final class PointerMovementTracker {
     private var lastLocation: CGPoint?
-    private var monitor: Any?
     private var lastMoveTimestamp: TimeInterval = 0
     private let nowProvider: () -> TimeInterval
     private let mouseLocationProvider: () -> CGPoint
@@ -20,29 +20,6 @@ final class PointerMovementTracker {
     ) {
         self.nowProvider = nowProvider
         self.mouseLocationProvider = mouseLocationProvider
-    }
-
-    deinit {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-        }
-    }
-
-    func start() {
-        guard monitor == nil else { return }
-        lastLocation = mouseLocationProvider()
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-            guard let self else { return event }
-            self.recordPointerLocation(self.mouseLocationProvider())
-            return event
-        }
-    }
-
-    func stop() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
-        }
     }
 
     func recordPointerLocation(_ current: CGPoint) {
@@ -61,9 +38,19 @@ final class PointerMovementTracker {
         lastLocation = mouseLocationProvider()
     }
 
+    /// 面板收不到连续的鼠标移动事件，因此在判断时主动取一次当前位置。
     var movedRecently: Bool {
+        recordPointerLocation(mouseLocationProvider())
         guard lastMoveTimestamp > 0 else { return false }
         return (nowProvider() - lastMoveTimestamp) < 0.25
+    }
+}
+
+private extension View {
+    /// `@Published` 在写入新值之前发出通知，此时回读只会拿到旧值，因此推迟到写入之后再刷新。
+    func onChanged<P: Publisher>(_ publisher: P, refresh: @escaping @MainActor () -> Void) -> some View
+    where P.Failure == Never {
+        onReceive(publisher) { _ in Task { @MainActor in refresh() } }
     }
 }
 
@@ -72,72 +59,48 @@ struct PastePanelView: View {
     let library: ClipboardLibrary
     let pasteStack: PasteStack
     let hotKeys: HotKeyCenter<PasteHotKeyAction>
-    @FocusState private var searching: Bool
     @ViewState private var pointerTracker = PointerMovementTracker()
+    @ViewState private var shelf = true
 
     var body: some View {
-        ZStack {
-            VStack(spacing: 0) {
-                PastePanelSearchBar(controller: controller, searching: $searching)
-                dividerLine
-                PastePanelPausedBanner(library: library, searching: $searching)
-                PastePanelStackBar(controller: controller, pasteStack: pasteStack)
-                HStack(spacing: 0) {
-                    PastePanelListColumn(
-                        controller: controller,
-                        library: library,
-                        hotKeys: hotKeys,
-                        pointerTracker: pointerTracker,
-                        searching: $searching
-                    )
+        VStack(spacing: 0) {
+            PastePanelSearchBar(controller: controller, shelf: shelf)
+            dividerLine
+            PastePanelPausedBanner(library: library)
+            PastePanelStackBar(controller: controller, pasteStack: pasteStack)
+            HStack(spacing: 0) {
+                PastePanelListColumn(
+                    controller: controller,
+                    library: library,
+                    hotKeys: hotKeys,
+                    pointerTracker: pointerTracker,
+                    shelf: shelf
+                )
+                if !shelf {
                     PastePanelPreviewColumn(controller: controller, library: library)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                PastePanelPermissionStrip(controller: controller)
-                dividerLine
-                PastePanelFooter(controller: controller)
             }
-
-            PastePanelQuickLookHost(controller: controller, library: library)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            PastePanelPermissionStrip(controller: controller)
+            dividerLine
+            PastePanelFooter(controller: controller, shelf: shelf)
         }
-        .background(ModaTheme.canvas.opacity(0.28))
+        .background(ModaTheme.canvas.opacity(0.82))
         .foregroundStyle(ModaTheme.textPrimary)
         .tint(ModaTheme.accentFill)
         .onAppear {
             controller.syncQuickLookState()
-            searching = !controller.isQuickLookPresented
-            pointerTracker.start()
+            pointerTracker.suppressHover()
             controller.syncSelection(in: controller.currentMatches())
         }
-        .onDisappear {
-            pointerTracker.stop()
-        }
-        .onReceive(controller.$searchFocusRequestTick) { _ in
-            if !controller.isQuickLookPresented {
-                searching = true
-            }
-        }
-        .onReceive(controller.$quickLookItemID) { id in
-            searching = (id == nil)
-        }
-        .onReceive(controller.$query) { _ in
-            pointerTracker.suppressHover()
-            searching = !controller.isQuickLookPresented
-        }
-        .onReceive(controller.$filter) { _ in
-            pointerTracker.suppressHover()
-            searching = !controller.isQuickLookPresented
-        }
+        .onReceive(controller.$panelPlacement) { shelf = $0 == .bottom }
+        .onReceive(controller.$query) { _ in pointerTracker.suppressHover() }
+        .onReceive(controller.$filter) { _ in pointerTracker.suppressHover() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             guard note.object is PastePanel else { return }
             controller.syncQuickLookState()
-            pointerTracker.start()
-            searching = !controller.isQuickLookPresented
+            pointerTracker.suppressHover()
             controller.syncSelection(in: controller.currentMatches())
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
-            guard note.object is PastePanel else { return }
-            pointerTracker.stop()
         }
     }
 
@@ -152,7 +115,8 @@ struct PastePanelView: View {
 
 private struct PastePanelSearchBar: View {
     let controller: PasteController
-    var searching: FocusState<Bool>.Binding
+    let shelf: Bool
+    @FocusState private var searching: Bool
     @State private var query = ""
     @State private var filter: PasteFilter = .all
     @State private var showPreview = true
@@ -161,10 +125,10 @@ private struct PastePanelSearchBar: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(searching.wrappedValue ? ModaTheme.accentText : ModaTheme.textSecondary)
+                .foregroundStyle(searching ? ModaTheme.accentText : ModaTheme.textSecondary)
                 .accessibilityHidden(true)
 
-            TextField(tr("搜索内容或来源应用…", "Search content or app…"), text: Binding(
+            TextField(tr("输入即可搜索内容或来源应用…", "Type to search content or app…"), text: Binding(
                 get: { query },
                 set: { newValue in
                     query = newValue
@@ -173,28 +137,32 @@ private struct PastePanelSearchBar: View {
             ))
             .textFieldStyle(.plain)
             .font(.system(size: 14.5))
-            .focused(searching)
+            .focused($searching)
+            .frame(maxWidth: shelf ? 260 : .infinity)
             .accessibilityLabel(tr("搜索剪贴板历史", "Search clipboard history"))
 
             if !query.isEmpty {
                 IconAction(title: tr("清除搜索", "Clear search"), symbol: "xmark.circle.fill") {
                     query = ""
-                    controller.query = ""
-                    searching.wrappedValue = true
+                    controller.clearSearch()
                 }
             }
 
-            filterMenu
+            if shelf {
+                filterChips
+                Spacer(minLength: 8)
+            } else {
+                filterMenu
 
-            IconAction(
-                title: showPreview
-                    ? tr("隐藏预览栏", "Hide preview pane")
-                    : tr("显示预览栏", "Show preview pane"),
-                symbol: "sidebar.right",
-                active: showPreview
-            ) {
-                controller.togglePreview()
-                searching.wrappedValue = true
+                IconAction(
+                    title: showPreview
+                        ? tr("隐藏预览栏", "Hide preview pane")
+                        : tr("显示预览栏", "Show preview pane"),
+                    symbol: "sidebar.right",
+                    active: showPreview
+                ) {
+                    controller.togglePreview()
+                }
             }
 
             IconAction(
@@ -215,12 +183,36 @@ private struct PastePanelSearchBar: View {
         .onReceive(controller.$showPreview) { showPreview = $0 }
     }
 
+    private var filterChips: some View {
+        HStack(spacing: 4) {
+            ForEach(PasteFilter.allCases) { item in
+                let selected = filter == item
+                let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+                Button { controller.filter = item } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: item.symbol).font(.system(size: 11, weight: .medium))
+                        Text(item.title).font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(selected ? ModaTheme.accentText : ModaTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(selected ? ModaTheme.selectedFill : Color.clear, in: shape)
+                    .overlay(shape.strokeBorder(selected ? ModaTheme.selectedBorder : Color.clear, lineWidth: 0.75))
+                    .contentShape(shape)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .fixedSize()
+        .help(tr("筛选类型 (Tab / ⇧Tab)", "Filter type (Tab / ⇧Tab)"))
+    }
+
     private var filterMenu: some View {
         Menu {
             ForEach(PasteFilter.allCases) { item in
                 Button {
                     controller.filter = item
-                    searching.wrappedValue = true
                 } label: {
                     Label {
                         Text(item.title)
@@ -266,7 +258,6 @@ private struct PastePanelSearchBar: View {
 
 private struct PastePanelPausedBanner: View {
     let library: ClipboardLibrary
-    var searching: FocusState<Bool>.Binding
     @State private var isPaused = false
     @State private var pauseMessage = ""
 
@@ -275,7 +266,6 @@ private struct PastePanelPausedBanner: View {
             if isPaused {
                 Button {
                     library.resumeRecording()
-                    searching.wrappedValue = true
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "pause.circle.fill")
@@ -304,8 +294,8 @@ private struct PastePanelPausedBanner: View {
             }
         }
         .onAppear { refresh() }
-        .onReceive(library.$isPaused) { _ in refresh() }
-        .onReceive(library.$pausedUntil) { _ in refresh() }
+        .onChanged(library.$isPaused) { refresh() }
+        .onChanged(library.$pausedUntil) { refresh() }
     }
 
     private func refresh() {
@@ -361,7 +351,7 @@ private struct PastePanelListColumn: View {
     let library: ClipboardLibrary
     let hotKeys: HotKeyCenter<PasteHotKeyAction>
     let pointerTracker: PointerMovementTracker
-    var searching: FocusState<Bool>.Binding
+    let shelf: Bool
 
     @State private var matches: [PasteSearchMatch] = []
     @State private var selectedID: UUID?
@@ -381,10 +371,10 @@ private struct PastePanelListColumn: View {
             library: library,
             hotKeys: hotKeys,
             pointerTracker: pointerTracker,
-            searching: searching
+            shelf: shelf
         )
-        .frame(width: showPreview ? PastePanel.listWidth : nil)
-        .frame(maxWidth: showPreview ? PastePanel.listWidth : .infinity, maxHeight: .infinity)
+        .frame(width: showPreview && !shelf ? PastePanel.listWidth : nil)
+        .frame(maxWidth: showPreview && !shelf ? PastePanel.listWidth : .infinity, maxHeight: .infinity)
         .onAppear { syncFromController() }
         .onReceive(controller.$displayedMatches) { matches = $0 }
         .onReceive(controller.$selectedID) { selectedID = $0 }
@@ -428,9 +418,9 @@ private struct PastePanelPreviewColumn: View {
             }
         }
         .onAppear { refresh() }
-        .onReceive(controller.$showPreview) { showPreview = $0; refresh() }
-        .onReceive(controller.$selectedID) { _ in refresh() }
-        .onReceive(controller.$displayedMatches) { _ in refresh() }
+        .onChanged(controller.$showPreview) { refresh() }
+        .onChanged(controller.$selectedID) { refresh() }
+        .onChanged(controller.$displayedMatches) { refresh() }
     }
 
     private func refresh() {
@@ -454,57 +444,60 @@ private struct PastePanelListHost: View {
     let library: ClipboardLibrary
     let hotKeys: HotKeyCenter<PasteHotKeyAction>
     let pointerTracker: PointerMovementTracker
-    var searching: FocusState<Bool>.Binding
+    let shelf: Bool
 
     var body: some View {
         if matches.isEmpty {
             emptyState
         } else {
             ScrollViewReader { scroll in
-                ScrollView {
-                    LazyVStack(spacing: 1) {
-                        ForEach(matches.indices, id: \.self) { index in
-                            let match = matches[index]
-                            let item = match.item
-                            PasteRow(
-                                item: item,
-                                index: index,
-                                selected: item.id == selectedID,
-                                highlightRanges: match.highlightRanges,
-                                matchedTitle: match.matchedTitle,
-                                controller: controller,
-                                library: library,
-                                onSelectFromPointer: {
-                                    guard pointerTracker.movedRecently else { return }
-                                    if controller.selectedID != item.id {
-                                        controller.selectedID = item.id
-                                    }
-                                },
-                                onTogglePin: {
-                                    controller.togglePin(item)
-                                    searching.wrappedValue = true
-                                }
-                            )
-                            .id(item.id)
-                        }
+                ScrollView(shelf ? .horizontal : .vertical) {
+                    if shelf {
+                        LazyHStack(spacing: 10) { rows }
+                            .padding(.vertical, 12)
+                    } else {
+                        LazyVStack(spacing: 1) { rows }
+                            .padding(6)
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 6)
                 }
-                .scrollIndicators(.automatic)
+                .contentMargins(.horizontal, shelf ? 12 : 0, for: .scrollContent)
+                .scrollIndicators(shelf ? .never : .automatic)
                 .onReceive(controller.$lastKeyboardNavigationTick) { _ in
                     pointerTracker.suppressHover()
                     if let selectedID = controller.selectedID {
                         scroll.scrollTo(selectedID)
                     }
                 }
-                .onReceive(controller.$searchFocusRequestTick) { _ in
-                    if let first = matches.first { scroll.scrollTo(first.item.id, anchor: .top) }
+                .onReceive(controller.$panelShownTick) { _ in
+                    if let first = matches.first { scroll.scrollTo(first.item.id, anchor: .topLeading) }
                 }
                 .onReceive(controller.$searchScrollTick) { _ in
-                    if let first = matches.first { scroll.scrollTo(first.item.id, anchor: .top) }
+                    if let first = matches.first { scroll.scrollTo(first.item.id, anchor: .topLeading) }
                 }
             }
+        }
+    }
+
+    private var rows: some View {
+        ForEach(Array(matches.enumerated()), id: \.element.item.id) { index, match in
+            let item = match.item
+            PasteRow(
+                item: item,
+                index: index,
+                selected: item.id == selectedID,
+                card: shelf,
+                highlightRanges: match.highlightRanges,
+                matchedTitle: match.matchedTitle,
+                controller: controller,
+                library: library,
+                onSelectFromPointer: {
+                    guard pointerTracker.movedRecently else { return }
+                    if controller.selectedID != item.id {
+                        controller.selectedID = item.id
+                    }
+                },
+                onTogglePin: { controller.togglePin(item) }
+            )
         }
     }
 
@@ -517,7 +510,6 @@ private struct PastePanelListHost: View {
                     actionTitle: tr("清除搜索", "Clear search"),
                     onAction: {
                         controller.query = ""
-                        searching.wrappedValue = true
                     }
                 )
             } else if filter != .all {
@@ -532,7 +524,6 @@ private struct PastePanelListHost: View {
                     actionTitle: tr("查看全部", "Show all"),
                     onAction: {
                         controller.filter = .all
-                        searching.wrappedValue = true
                     }
                 )
             } else if isPaused {
@@ -542,7 +533,6 @@ private struct PastePanelListHost: View {
                     actionTitle: tr("继续记录", "Resume recording"),
                     onAction: {
                         library.resumeRecording()
-                        searching.wrappedValue = true
                     }
                 )
             } else {
@@ -626,23 +616,24 @@ private struct PastePanelPermissionStrip: View {
 
 private struct PastePanelFooter: View {
     let controller: PasteController
+    let shelf: Bool
     @State private var showPreview = true
     @State private var count = 0
 
     var body: some View {
         HStack(spacing: 8) {
-            if showPreview {
+            if showPreview || shelf {
                 HStack(spacing: 10) {
                     shortcutHint("↩", tr("粘贴", "Paste"))
                     shortcutHint("⇧↩", tr("纯文本", "Plain"))
-                    shortcutHint("⌘Y", tr("预览", "Quick Look"))
+                    shortcutHint(tr("空格", "Space"), tr("预览", "Preview"))
                     shortcutHint("⌘C", tr("复制", "Copy"))
                     shortcutHint("⌘P", tr("置顶", "Pin"))
                 }
             } else {
                 HStack(spacing: 8) {
                     shortcutHint("↩", tr("粘贴", "Paste"))
-                    shortcutHint("⇧↩", tr("纯文本", "Plain"))
+                    shortcutHint(tr("空格", "Space"), tr("预览", "Preview"))
                     shortcutHint("⌘C", tr("复制", "Copy"))
                 }
             }
@@ -681,7 +672,7 @@ private struct PastePanelFooter: View {
     }
 }
 
-private struct PastePanelQuickLookHost: View {
+struct PastePanelQuickLookHost: View {
     let controller: PasteController
     let library: ClipboardLibrary
     @State private var item: PasteItem?
@@ -693,9 +684,9 @@ private struct PastePanelQuickLookHost: View {
             }
         }
         .onAppear { refresh() }
-        .onReceive(controller.$quickLookItemID) { _ in refresh() }
-        .onReceive(controller.$displayedMatches) { _ in refresh() }
-        .onReceive(library.$itemsRevision) { _ in
+        .onChanged(controller.$quickLookItemID) { refresh() }
+        .onChanged(controller.$displayedMatches) { refresh() }
+        .onChanged(library.$itemsRevision) {
             controller.syncQuickLookState()
             refresh()
         }
@@ -711,12 +702,13 @@ private struct PastePanelQuickLookHost: View {
     }
 }
 
-// MARK: - Compact List Row (36-40pt)
+// MARK: - List Row (36-40pt) and Shelf Card
 
 private struct PasteRow: View {
     let item: PasteItem
     let index: Int
     let selected: Bool
+    let card: Bool
     let highlightRanges: [Range<String.Index>]
     let matchedTitle: String
     let controller: PasteController
@@ -743,12 +735,13 @@ private struct PasteRow: View {
 
     private var highlightedTitle: AttributedString {
         let title = rowTitle
+        let onAccent = selected && !card
         var attr = AttributedString(title)
         guard matchedTitle == title else { return attr }
         for range in highlightRanges where range.lowerBound >= title.startIndex && range.upperBound <= title.endIndex {
             if let attrRange = Range(range, in: attr) {
-                attr[attrRange].foregroundColor = ModaTheme.accentText
-                attr[attrRange].backgroundColor = ModaTheme.accentFill.opacity(0.16)
+                attr[attrRange].foregroundColor = onAccent ? .white : ModaTheme.accentText
+                attr[attrRange].backgroundColor = onAccent ? .white.opacity(0.24) : ModaTheme.accentFill.opacity(0.16)
                 attr[attrRange].font = .system(size: 13, weight: .semibold)
             }
         }
@@ -771,66 +764,17 @@ private struct PasteRow: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-        HStack(spacing: 8) {
-            leadingVisual
-                .frame(width: 28)
-
-            Text(hasValidHighlights ? highlightedTitle : AttributedString(rowTitle))
-                .font(.system(size: 13, weight: selected ? .medium : .regular))
-                .foregroundStyle(ModaTheme.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 5) {
-                if item.isPinned {
-                    Button(action: onTogglePin) {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(ModaTheme.accentText)
-                            .frame(width: 18, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(pinTitle)
-                    .accessibilityLabel(pinTitle)
-                } else if hovered || selected {
-                    Button(action: onTogglePin) {
-                        Image(systemName: "pin")
-                            .font(.system(size: 10))
-                            .foregroundStyle(ModaTheme.textTertiary)
-                            .frame(width: 18, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(pinTitle)
-                    .accessibilityLabel(pinTitle)
-                }
-
-                Text(verbatim: shortRelativeTime)
-                    .font(.system(size: 10.5))
-                    .monospacedDigit()
-                    .foregroundStyle(ModaTheme.textTertiary)
-                    .lineLimit(1)
-
-                if index < 9 {
-                    Text(verbatim: "⌘\(index + 1)")
-                        .font(.system(size: 10, weight: .medium, design: .rounded))
-                        .foregroundStyle(selected ? ModaTheme.accentText : ModaTheme.textTertiary.opacity(0.85))
-                        .frame(width: 20, height: 16)
-                        .background(
-                            selected ? ModaTheme.accentFill.opacity(0.14) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        )
-                        .accessibilityHidden(true)
-                }
-            }
-            .layoutPriority(1)
+        let shape = RoundedRectangle(cornerRadius: card ? 12 : 7, style: .continuous)
+        Group {
+            if card { cardContent } else { rowContent }
         }
-        .padding(.horizontal, 8)
-        .frame(height: item.kind == .image ? 40 : 36)
-        .background(selected ? ModaTheme.selectedFill : Color.clear, in: shape)
+        .background(background, in: shape)
+        .clipShape(shape)
+        .overlay {
+            if card {
+                shape.strokeBorder(selected ? ModaTheme.accentFill : ModaTheme.separator, lineWidth: selected ? 3 : 1)
+            }
+        }
         .contentShape(shape)
         .onTapGesture {
             controller.paste(item)
@@ -845,9 +789,9 @@ private struct PasteRow: View {
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { controller.paste(item) }
         .accessibilityHint(tr("点击或按回车粘贴", "Click or press Return to paste"))
-        .task(id: "\(library.persistsHistory)-\(item.thumbBlobPath ?? item.imageBlobPath ?? item.id.uuidString)") {
+        .task(id: "\(card)-\(library.persistsHistory)-\(item.thumbBlobPath ?? item.imageBlobPath ?? item.id.uuidString)") {
             guard item.kind == .image else { return }
-            let loaded = await library.thumbnailCache.loadThumbnail(for: item, store: library.activeStore)
+            let loaded = await library.thumbnailCache.loadThumbnail(for: item, store: library.activeStore, card: card)
             if !Task.isCancelled { thumbnailImage = loaded }
         }
         .task(id: item.sourceBundleID ?? "") {
@@ -878,6 +822,163 @@ private struct PasteRow: View {
         .contextMenu {
             rowContextMenu
         }
+    }
+
+    private var background: Color {
+        if card { return ModaTheme.surfaceElevated }
+        return selected ? ModaTheme.accentFill : .clear
+    }
+
+    private var rowContent: some View {
+        HStack(spacing: 8) {
+            leadingVisual
+                .frame(width: 28)
+
+            Text(hasValidHighlights ? highlightedTitle : AttributedString(rowTitle))
+                .font(.system(size: 13, weight: selected ? .medium : .regular))
+                .foregroundStyle(selected ? Color.white : ModaTheme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 5) {
+                pinAndTime
+                shortcutBadge
+                    .frame(width: index < 9 ? 20 : 0)
+            }
+            .layoutPriority(1)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: item.kind == .image ? 40 : 36)
+    }
+
+    @ViewBuilder
+    private var pinAndTime: some View {
+        let quiet = selected ? Color.white.opacity(0.85) : ModaTheme.textTertiary
+        if item.isPinned || hovered || selected {
+            Button(action: onTogglePin) {
+                Image(systemName: item.isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 10, weight: item.isPinned ? .semibold : .regular))
+                    .foregroundStyle(selected ? Color.white : item.isPinned ? ModaTheme.accentText : ModaTheme.textTertiary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(pinTitle)
+            .accessibilityLabel(pinTitle)
+        }
+
+        Text(verbatim: shortRelativeTime)
+            .font(.system(size: 10.5))
+            .monospacedDigit()
+            .foregroundStyle(quiet)
+            .lineLimit(1)
+    }
+
+    @ViewBuilder
+    private var shortcutBadge: some View {
+        if index < 9 {
+            Text(verbatim: "⌘\(index + 1)")
+                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .foregroundStyle(selected && !card ? Color.white : ModaTheme.textTertiary)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var cardContent: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                if let sourceIcon {
+                    Image(nsImage: sourceIcon).resizable().scaledToFit().frame(width: 18, height: 18)
+                } else {
+                    kindSymbolFallback
+                }
+                Text(item.kind.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(selected ? Color.white : ModaTheme.textPrimary)
+                Spacer(minLength: 4)
+                pinAndTime
+            }
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(selected ? ModaTheme.accentFill : ModaTheme.surfaceWell)
+
+            cardBody
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+
+            HStack(spacing: 6) {
+                Text(verbatim: itemMetric(for: item))
+                    .font(.system(size: 10.5))
+                    .monospacedDigit()
+                    .foregroundStyle(ModaTheme.textTertiary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                shortcutBadge
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+        }
+        .frame(width: 220)
+        .frame(maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var cardBody: some View {
+        switch item.kind {
+        case .image:
+            if let thumbnailImage {
+                Image(nsImage: thumbnailImage).resizable().scaledToFit().padding(8)
+            } else {
+                cardSymbol
+            }
+        case .color:
+            item.colorHex.flatMap(ClipboardClassifier.nsColor(fromHex:)).map { Color(nsColor: $0) } ?? ModaTheme.surfaceWell
+        case .file:
+            VStack(spacing: 8) {
+                if let fileIcon {
+                    Image(nsImage: fileIcon).resizable().scaledToFit().frame(width: 52, height: 52)
+                } else {
+                    cardSymbol
+                }
+                Text(hasValidHighlights ? highlightedTitle : AttributedString(rowTitle))
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(ModaTheme.textPrimary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            }
+            .padding(.horizontal, 12)
+        case .text, .link:
+            VStack(alignment: .leading, spacing: 4) {
+                if item.kind == .link, let domain = item.linkDomainSummary {
+                    Text(verbatim: domain)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(ModaTheme.textPrimary)
+                        .lineLimit(1)
+                }
+                Text(hasValidHighlights ? highlightedTitle : AttributedString(cardText))
+                    .font(.system(size: 12, design: item.looksLikeCode ? .monospaced : .default))
+                    .foregroundStyle(item.kind == .link ? ModaTheme.textSecondary : ModaTheme.textPrimary)
+                    .lineSpacing(2)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+        }
+    }
+
+    /// 卡片只显示开头若干行，不必排版全文。
+    private var cardText: String {
+        let head = item.text.drop(while: \.isWhitespace).prefix(600)
+        return head.isEmpty ? rowTitle : String(head)
+    }
+
+    private var cardSymbol: some View {
+        Image(systemName: item.kind.symbol)
+            .font(.system(size: 28))
+            .foregroundStyle(ModaTheme.textTertiary)
     }
 
     @ViewBuilder
@@ -947,7 +1048,7 @@ private struct PasteRow: View {
     private var kindSymbolFallback: some View {
         Image(systemName: item.kind.symbol)
             .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(selected ? ModaTheme.accentText : ModaTheme.textSecondary)
+            .foregroundStyle(selected ? Color.white : ModaTheme.textSecondary)
             .frame(width: 18, height: 18)
     }
 
@@ -976,7 +1077,7 @@ private struct PasteRow: View {
         Button {
             controller.toggleQuickLook(for: item)
         } label: {
-            Label(tr("快速预览 (⌘Y)", "Quick Look (⌘Y)"), systemImage: "eye")
+            Label(tr("快速预览 (空格)", "Quick Look (Space)"), systemImage: "eye")
         }
 
         let stackShortcut = controller.hotKeys.bindings[.togglePasteStack].map { " (\($0.display))" } ?? ""
@@ -1454,28 +1555,28 @@ private struct PreviewPane: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help(tr("转换并粘贴", "Transform & Paste"))
             }
 
-            IconAction(title: tr("快速预览 (⌘Y)", "Quick Look (⌘Y)"), symbol: "eye") { controller.toggleQuickLook(for: item) }
+            IconAction(title: tr("快速预览 (空格)", "Quick Look (Space)"), symbol: "eye") { controller.toggleQuickLook(for: item) }
         }
         .padding(.horizontal, 12)
         .frame(height: 30)
     }
+}
 
-    private func itemMetric(for item: PasteItem) -> String {
-        switch item.kind {
-        case .text, .link:
-            let lines = item.lineCount
-            return tr("\(item.charCount) 字符 · \(lines) 行", "\(item.charCount) chars · \(lines) ln")
-        case .image:
-            if let dimensions = item.dimensionsLabel {
-                return dimensions
-            }
-            return tr("图片", "Image")
-        case .file:
-            let count = item.filePaths.count
-            return tr("\(count) 个文件", count == 1 ? "1 file" : "\(count) files")
-        case .color:
-            return item.colorHex ?? tr("颜色", "Color")
+private func itemMetric(for item: PasteItem) -> String {
+    switch item.kind {
+    case .text, .link:
+        let lines = item.lineCount
+        return tr("\(item.charCount) 字符 · \(lines) 行", "\(item.charCount) chars · \(lines) ln")
+    case .image:
+        if let dimensions = item.dimensionsLabel {
+            return dimensions
         }
+        return tr("图片", "Image")
+    case .file:
+        let count = item.filePaths.count
+        return tr("\(count) 个文件", count == 1 ? "1 file" : "\(count) files")
+    case .color:
+        return item.colorHex ?? tr("颜色", "Color")
     }
 }
 

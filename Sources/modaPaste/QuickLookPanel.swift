@@ -97,20 +97,16 @@ struct QuickLookOverlayView: View {
         let currentKey = modelKey
         let preview = (cachedModelKey == currentKey ? cachedModel : nil)
             ?? QuickLookPreviewModel.make(for: item, formatJSON: false)
-        ZStack {
-            Color.black.opacity(0.28).ignoresSafeArea().onTapGesture { controller.dismissQuickLook() }
-            VStack(spacing: 0) {
-                header(preview)
-                Rectangle().fill(ModaTheme.separator).frame(height: 1)
-                contentBody(preview).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                Rectangle().fill(ModaTheme.separator).frame(height: 1)
-                footer(preview)
-            }
-            .background(ModaTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous).strokeBorder(ModaTheme.separator, lineWidth: 0.75))
-            .shadow(color: .black.opacity(0.22), radius: 22, y: 10)
-            .padding(16)
+        VStack(spacing: 0) {
+            header(preview)
+            Rectangle().fill(ModaTheme.separator).frame(height: 1)
+            contentBody(preview).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            Rectangle().fill(ModaTheme.separator).frame(height: 1)
+            footer(preview)
         }
+        .background(ModaTheme.surfaceElevated)
+        .foregroundStyle(ModaTheme.textPrimary)
+        .tint(ModaTheme.accentFill)
         .task(id: currentKey) {
             let hydrated = await library.itemWithFullTextOffMain(item)
             guard !Task.isCancelled else { return }
@@ -126,7 +122,11 @@ struct QuickLookOverlayView: View {
         .task(id: "\(library.persistsHistory)-\(item.id.uuidString)-\(item.imageBlobPath ?? "")") {
             loadedImage = nil; loadedImageID = nil
             guard item.kind == .image else { return }
-            let result = await QuickLookPreviewModel.loadImage(for: item, store: library.activeStore)
+            let result = await QuickLookPreviewModel.loadImage(
+                for: item,
+                store: library.activeStore,
+                maxPixelSize: ImageDownsampler.panelPreviewMaxPixelSize(pointSize: PanelPlacementCalculator.quickLookMaxSize)
+            )
             if !Task.isCancelled { loadedImage = result.loaded; loadedImageID = result.finishedID }
         }
     }

@@ -82,26 +82,27 @@ final class ThumbnailCache {
         fullImageCache.object(forKey: path as NSString)
     }
 
-    func loadThumbnail(for item: PasteItem, store: HistoryStore) async -> NSImage? {
+    /// 底部卡片的图片区约 200pt 宽，已存的缩略图不够清晰，从原图按此尺寸解码。
+    static let cardPixelSize = 440
+
+    func loadThumbnail(for item: PasteItem, store: HistoryStore, card: Bool = false) async -> NSImage? {
         guard item.kind == .image else { return nil }
-        let cacheKey = item.thumbBlobPath ?? item.imageBlobPath
-        guard let cacheKey else { return nil }
+        guard let path = (card ? item.imageBlobPath : nil) ?? item.thumbBlobPath ?? item.imageBlobPath else { return nil }
+        let cacheKey = card ? "card:\(path)" : path
         if let existing = cache.object(forKey: cacheKey as NSString) {
             return existing
         }
 
         let thumbURL = item.thumbBlobPath.flatMap(store.blobURL(for:))
         let imageURL = item.imageBlobPath.flatMap(store.blobURL(for:))
-        let maxPixel = ClipboardIngestWorker.maxThumbnailPixelSize
+        let maxPixel = card ? Self.cardPixelSize : ClipboardIngestWorker.maxThumbnailPixelSize
+        let sources = (card ? [imageURL, thumbURL] : [thumbURL, imageURL]).compactMap { $0 }
 
         let loaded: NSImage? = await Task.detached(priority: .userInitiated) {
-            if let thumbURL,
-               let image = ImageDownsampler.downsampleImage(at: thumbURL, maxPixelSize: maxPixel) {
-                return image
-            }
-            if let imageURL,
-               let image = ImageDownsampler.downsampleImage(at: imageURL, maxPixelSize: maxPixel) {
-                return image
+            for url in sources {
+                if let image = ImageDownsampler.downsampleImage(at: url, maxPixelSize: maxPixel) {
+                    return image
+                }
             }
             return nil
         }.value
