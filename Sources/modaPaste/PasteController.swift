@@ -234,6 +234,12 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             defaults.set(panelPlacement.rawValue, forKey: PanelPlacementPreference.storageKey)
         }
     }
+    @Published var stackOverlayPlacement: PasteStackOverlayPlacement {
+        didSet {
+            defaults.set(stackOverlayPlacement.rawValue, forKey: PasteStackOverlayPlacement.storageKey)
+            repositionStackOverlay()
+        }
+    }
     @Published var showPreview: Bool {
         didSet {
             defaults.set(showPreview, forKey: Self.showPreviewKey)
@@ -278,6 +284,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
     private var status: NSStatusItem?
     private var panel: PastePanel?
+    private(set) var stackOverlay: ModaFloatingPanel?
     private var quickLookPanel: PastePanel?
     private var settings: ModaSettingsWindow?
     private var onboardingWindow: NSWindow?
@@ -287,7 +294,6 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     private var pendingAutoPasteTask: Task<Void, Never>?
     private var pendingPasteTask: Task<Void, Never>?
     private var pasteGeneration: UInt64 = 0
-    private var pasteStackCancellable: AnyCancellable?
     private var searchCancellables: Set<AnyCancellable> = []
     private var searchTask: Task<Void, Never>?
     private var searchGeneration: UInt64 = 0
@@ -344,6 +350,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         } else {
             self.panelPlacement = .bottom
         }
+        self.stackOverlayPlacement = defaults.string(forKey: PasteStackOverlayPlacement.storageKey)
+            .flatMap(PasteStackOverlayPlacement.init(rawValue:)) ?? .bottomRight
         self.showPreview = defaults.object(forKey: Self.showPreviewKey) as? Bool ?? true
 
         self.permissionMonitor = PermissionMonitor(
@@ -387,11 +395,6 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             )
             self?.showWarningToast(tr("无法保存剪贴板历史", "Could not save clipboard history."))
         }
-        pasteStackCancellable = pasteStack.$items
-            .combineLatest(pasteStack.$isActive)
-            .sink { [weak self] items, active in
-                self?.updateStatusItemStackBadge(count: items.count, isActive: active)
-            }
         self.library.$items
             .dropFirst()
             .sink { [weak self] _ in
@@ -441,6 +444,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         diagnostics.info(category: "app", event: "launched")
         NSApp.setActivationPolicy(.accessory)
         makeStatusItem()
+        observePasteStack()
         buildMainMenu()
         library.start()
         Task { @MainActor [weak self] in
@@ -470,6 +474,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
                            name: NSLocale.currentLocaleDidChangeNotification, object: nil)
         center.addObserver(self, selector: #selector(updateWindowTitle),
                            name: ModaLocale.changedNotification, object: nil)
+        center.addObserver(self, selector: #selector(repositionStackOverlay),
+                           name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
         if let frontmost = NSWorkspace.shared.frontmostApplication, frontmost != .current {
             lastExternalApp = frontmost
@@ -651,6 +657,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         panelShownTick &+= 1
         position(panel, source: source)
         panel.presentPanel()
+        repositionStackOverlay()
     }
 
     private var hasVisibleWindow: Bool {
@@ -934,6 +941,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func handleCapturedItemForPasteStack(_ item: PasteItem) {
+        guard pasteStack.isActive else { return }
         let resolved = library.itemWithFullText(item)
         guard PasteStack.allowsEnqueue(
             resolved,
@@ -941,9 +949,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             ignoreSecrets: library.ignoreSecrets,
             customIgnoredBundleIDs: Set(library.ignoredBundleIDs)
         ) else { return }
-        guard pasteStack.enqueueCapturedIfActive(resolved.summarized(), filterSensitiveContent: library.filterSensitiveContent,
-                                                 ignoreSecrets: false, customIgnoredBundleIDs: Set(library.ignoredBundleIDs)) else { return }
-        showBriefToast("square.stack.3d.up.fill", tr("已加入粘贴栈（\(pasteStack.count) 项）", "Added to Paste Stack (\(pasteStack.count))"), tone: .info)
+        pasteStack.enqueueCapturedIfActive(resolved.summarized(), filterSensitiveContent: library.filterSensitiveContent,
+                                           ignoreSecrets: false, customIgnoredBundleIDs: Set(library.ignoredBundleIDs))
     }
 
     func handleTogglePasteStackHotKey() {
@@ -955,22 +962,20 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             showBriefToast("xmark.circle", tr("已关闭并清空粘贴栈", "Paste Stack cleared"), tone: .info)
         } else {
             pasteStack.activate()
-            showBriefToast("square.stack.3d.up.fill", tr("粘贴栈已开启 · 复制内容将自动入队", "Paste Stack active · Copies will queue"), tone: .info, duration: 1.6)
         }
     }
 
     func enqueueToPasteStack(_ item: PasteItem) {
         let resolved = library.itemWithFullText(item)
-        if PasteStack.allowsEnqueue(
+        guard PasteStack.allowsEnqueue(
             resolved,
             filterSensitiveContent: library.filterSensitiveContent,
             ignoreSecrets: library.ignoreSecrets,
             customIgnoredBundleIDs: Set(library.ignoredBundleIDs)
         ), pasteStack.enqueue(resolved.summarized(), filterSensitiveContent: library.filterSensitiveContent,
-                              ignoreSecrets: false, customIgnoredBundleIDs: Set(library.ignoredBundleIDs)) {
-            showBriefToast("square.stack.3d.up.fill", tr("已加入粘贴栈（\(pasteStack.count) 项）", "Added to Paste Stack (\(pasteStack.count))"), tone: .success)
-        } else {
+                              ignoreSecrets: false, customIgnoredBundleIDs: Set(library.ignoredBundleIDs)) else {
             showWarningToast(tr("隐私或敏感内容无法加入粘贴栈", "Sensitive or excluded items cannot be added to Paste Stack"))
+            return
         }
     }
 
@@ -1033,6 +1038,35 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
     private func showBriefToast(_ symbol: String, _ message: String, tone: ModaBannerTone, duration: TimeInterval = 1.2) {
         toastPresenter(ToastNotificationPayload(symbol: symbol, message: message, tone: tone, actionTitle: nil, duration: duration), nil)
+    }
+
+    func observePasteStack() {
+        pasteStack.onStatusChange = { [weak self] in
+            guard let self else { return }
+            self.updateStatusItemStackBadge(count: self.pasteStack.count, isActive: self.pasteStack.isActive)
+            guard self.pasteStack.isActive else {
+                self.stackOverlay?.dismiss()
+                self.stackOverlay = nil
+                return
+            }
+            if self.stackOverlay == nil {
+                self.stackOverlay = PasteStackOverlay.makePanel(stack: self.pasteStack, hotKeys: self.hotKeys)
+            }
+            self.repositionStackOverlay()
+        }
+    }
+
+    @objc private func repositionStackOverlay() {
+        guard let overlay = stackOverlay else { return }
+        let currentScreen = overlay.isVisible ? overlay.screen : nil
+        guard let screen = currentScreen ?? ModaFloatingPanel.activeScreen() else { return }
+        let frame = stackOverlayPlacement.frame(
+            in: screen.visibleFrame,
+            size: PasteStackOverlay.size(count: pasteStack.count),
+            avoiding: panel?.isVisible == true ? panel?.frame : nil
+        )
+        if overlay.frame != frame { overlay.setFrame(frame, display: true) }
+        if !overlay.isVisible { overlay.show(makeKey: false) }
     }
 
     private func updateStatusItemStackBadge(count: Int, isActive: Bool) {
@@ -1549,6 +1583,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         }
         panel.onDismiss = { [weak self] in
             self?.dismissQuickLook()
+            self?.repositionStackOverlay()
         }
         self.panel = panel
         return panel

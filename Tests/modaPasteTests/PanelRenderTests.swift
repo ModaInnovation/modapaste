@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import ModaAppCore
+import ModaDesign
 import ModaHotKey
 import Testing
 @testable import modaPaste
@@ -70,12 +71,79 @@ struct PanelRenderTests {
     }
 
     @MainActor
-    private func capture(_ panel: PastePanel, frame: CGRect, to file: URL, after action: () -> Void) async throws {
+    @Test("Live Paste Stack overlay follows activation, settings, copies, pastes and lock")
+    func renderStackOverlay() async throws {
+        let output = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["MODAPASTE_RENDER"]))
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        _ = NSApplication.shared
+        let suite = "modaPaste.tests.stackOverlay.\(UUID().uuidString)"
+        let appearance = NSApp.appearance
+        NSApp.appearance = NSAppearance(named: .aqua)
+        defer { NSApp.appearance = appearance }
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        let store = try HistoryStore(directoryURL: directory, inMemory: true)
+        let board = NSPasteboard.withUniqueName()
+        defer {
+            board.releaseGlobally()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: board)
+        await library.waitForStartupLoad()
+        let controller = PasteController(library: library, defaults: defaults, postEventPreflight: { false },
+                                         toastPresenter: { _, _ in })
+        controller.observePasteStack()
+        defer { controller.pasteStack.reset() }
+        #expect(controller.stackOverlay == nil)
+        #expect(controller.stackOverlayPlacement == .bottomRight)
+        controller.handleTogglePasteStackHotKey()
+        let overlay = try #require(controller.stackOverlay)
+        #expect(overlay.isVisible && !overlay.canBecomeKey && overlay.ignoresMouseEvents)
+        #expect(!overlay.hidesOnDeactivate && !overlay.dismissOnOutsideClick)
+        #expect(overlay.collectionBehavior.contains([.canJoinAllSpaces, .fullScreenAuxiliary]))
+        let screen = try #require(overlay.screen).visibleFrame
+        for placement in PasteStackOverlayPlacement.allCases {
+            controller.stackOverlayPlacement = placement
+            #expect(defaults.string(forKey: PasteStackOverlayPlacement.storageKey) == placement.rawValue)
+            let expected = placement.frame(in: screen, size: PasteStackOverlay.size(count: 0))
+            #expect(abs(overlay.frame.minX - expected.minX) < 1)
+            #expect(abs(overlay.frame.minY - expected.minY) < 1)
+        }
+        try await capture(overlay, frame: overlay.frame, to: output.appendingPathComponent("stack-empty.png")) {}
+        controller.stackOverlayPlacement = .bottomRight
+        let first = PasteItem(kind: .text, text: "周四上午十点评审，请带上最新的路线图。")
+        library.add(first, notifyCapture: true)
+        library.add(PasteItem(kind: .link, text: "https://modainnovation.com"), notifyCapture: true)
+        library.add(PasteItem(kind: .image, text: "Image", pixelWidth: 1280, pixelHeight: 720), notifyCapture: true)
+        controller.enqueueToPasteStack(first)
+        #expect(controller.stackOverlay === overlay)
+        #expect(overlay.frame.size == PasteStackOverlay.size(count: 4))
+        try await capture(overlay, frame: overlay.frame, to: output.appendingPathComponent("stack-items.png")) {}
+        #expect(controller.pasteStack.count == 4 && overlay.isVisible)
+        controller.executePasteNextFromStack(targetPID: nil, activateTarget: { false })
+        await controller.waitForPendingPaste()
+        #expect(board.string(forType: .string) == first.text)
+        #expect(overlay.isVisible && overlay.frame.size == PasteStackOverlay.size(count: 3))
+        controller.pasteStack.clear()
+        #expect(overlay.isVisible && controller.pasteStack.isEmpty)
+        controller.enqueueToPasteStack(first)
+        controller.pasteStack.dequeueNext()
+        #expect(!overlay.isVisible && controller.stackOverlay == nil)
+        controller.enqueueToPasteStack(first)
+        let reopened = try #require(controller.stackOverlay)
+        controller.handleSystemSuspend()
+        #expect(!reopened.isVisible && controller.stackOverlay == nil)
+    }
+
+    @MainActor
+    private func capture(_ panel: ModaFloatingPanel, frame: CGRect, to file: URL, after action: () -> Void) async throws {
+        let wasVisible = panel.isVisible
         panel.setFrame(frame, display: true)
         // Keep the window out of the way: above the wallpaper, below every normal window, never key.
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
         panel.orderFrontRegardless()
-        defer { panel.orderOut(nil) }
+        defer { if !wasVisible { panel.orderOut(nil) } }
         try await Task.sleep(for: .milliseconds(500))
         action()
         try await Task.sleep(for: .milliseconds(700))
