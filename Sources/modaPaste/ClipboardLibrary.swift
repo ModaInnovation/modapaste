@@ -706,7 +706,9 @@ final class ClipboardLibrary: ObservableObject {
     }
 
     @discardableResult
-    func commitCopy(_ item: PasteItem, plainTextOnly: Bool = false, payload: PasteBlobPayload) -> Bool {
+    func commitCopy(
+        _ item: PasteItem, plainTextOnly: Bool = false, payload: PasteBlobPayload, stackRead: StackPasteRead? = nil
+    ) -> Bool {
         var resolved = item
         if let plain = payload.plainText, !plain.isEmpty || item.charCount == 0 {
             resolved = item.withFullText(plain)
@@ -721,7 +723,8 @@ final class ClipboardLibrary: ObservableObject {
             to: pasteboard,
             blobURLResolver: resolvedBlobURL(for:),
             plainTextOnly: plainTextOnly,
-            payload: resolvedPayload
+            payload: resolvedPayload,
+            stackRead: stackRead
         )
         guard wrote else { return false }
         syncPasteboardChangeCount()

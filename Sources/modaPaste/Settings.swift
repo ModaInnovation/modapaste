@@ -114,8 +114,8 @@ private struct ClipboardPreferences: View {
             ModaHotKeyRow(
                 action: .pasteNextFromStack,
                 symbol: "arrow.down.doc",
-                detail: tr("按 FIFO / LIFO 顺序粘贴粘贴栈中的下一项。",
-                           "Paste the next queued item in FIFO or LIFO order."),
+                detail: tr("开启自动粘贴后，栈内有内容时也可在其他应用按 ⌘V 逐项粘贴。",
+                           "With auto-paste enabled, press ⌘V in other apps to paste queued items one by one."),
                 center: hotKeys,
                 allowClear: true,
                 showsInlineError: true

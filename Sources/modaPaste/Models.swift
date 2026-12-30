@@ -759,7 +759,8 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
         to pasteboard: NSPasteboard,
         blobURLResolver: ((String) -> URL?)? = nil,
         plainTextOnly: Bool = false,
-        payload: PasteBlobPayload? = nil
+        payload: PasteBlobPayload? = nil,
+        stackRead: StackPasteRead? = nil
     ) -> Bool {
         switch kind {
         case .file:
@@ -771,11 +772,13 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
                     return false
                 }
                 pasteboard.clearContents()
+                if let stackRead { return stackRead.write(existingURLs, to: pasteboard) }
                 return pasteboard.writeObjects(existingURLs)
             }
             let plain = payload?.plainText ?? text
             guard !plain.isEmpty else { return false }
             pasteboard.clearContents()
+            if let stackRead { return stackRead.write([plain as NSString], to: pasteboard) }
             return pasteboard.setString(plain, forType: .string)
 
         case .image:
@@ -792,6 +795,11 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
                 return false
             }
             pasteboard.clearContents()
+            if let stackRead {
+                let image = NSPasteboardItem()
+                guard image.setData(data, forType: .png) else { return false }
+                return stackRead.write([image], to: pasteboard)
+            }
             return pasteboard.setData(data, forType: .png)
 
         case .text, .link, .color:
@@ -820,6 +828,12 @@ struct PasteItem: Identifiable, Codable, Hashable, Sendable {
             }
             pasteboard.clearContents()
             let plain = payload?.plainText ?? text
+            if let stackRead {
+                let item = NSPasteboardItem()
+                guard item.setString(plain, forType: .string) else { return false }
+                if let (data, type) = richPayload { item.setData(data, forType: type) }
+                return stackRead.write([item], to: pasteboard)
+            }
             let ok = pasteboard.setString(plain, forType: .string)
             if let (data, type) = richPayload {
                 pasteboard.setData(data, forType: type)

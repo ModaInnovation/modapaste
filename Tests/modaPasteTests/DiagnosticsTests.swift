@@ -85,7 +85,7 @@ struct DiagnosticsTests {
             postEventPreflight: { granted },
             postEventRequest: { granted },
             openSettingsURL: { _ in true },
-            pasteCommandSender: { nil }
+            pasteCommandSender: { _ in nil }
         )
 
         let contributor = controller.diagnosticContributor()
@@ -174,7 +174,7 @@ struct DiagnosticsTests {
             postEventPreflight: { true },
             postEventRequest: { true },
             openSettingsURL: { _ in true },
-            pasteCommandSender: { "event_source_unavailable" }
+            pasteCommandSender: { _ in "event_source_unavailable" }
         )
 
         hotKeys.start()
