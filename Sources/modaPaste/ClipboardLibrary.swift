@@ -154,6 +154,7 @@ final class ClipboardLibrary: ObservableObject {
 
     private let defaults: UserDefaults
     private let pasteboard: NSPasteboard
+    private var copiedFolders: [ShelfFolder] = []
     private let workspaceNotificationCenter: NotificationCenter
     private let distributedNotificationCenter: NotificationCenter
     private let now: () -> Date
@@ -648,6 +649,27 @@ final class ClipboardLibrary: ObservableObject {
 
     func syncPasteboardChangeCount() {
         lastChangeCount = pasteboard.changeCount
+        copiedFolders.removeAll()
+    }
+
+    func allowsTransfer(_ item: PasteItem) -> Bool {
+        PasteStack.allowsEnqueue(
+            item, filterSensitiveContent: filterSensitiveContent, ignoreSecrets: ignoreSecrets,
+            customIgnoredBundleIDs: Set(ignoredBundleIDs)
+        )
+    }
+
+    func copyShelf(_ selection: [ShelfItem], stackRead: StackPasteRead? = nil) -> Bool {
+        guard !selection.isEmpty, selection.allSatisfy({ allowsTransfer($0.item) }),
+              let writers = try? selection.map({ try $0.writer(includeImageURL: selection.count > 1) })
+        else { return false }
+        pasteboard.clearContents()
+        let wrote = stackRead?.write(writers, to: pasteboard) ?? pasteboard.writeObjects(writers)
+        syncPasteboardChangeCount()
+        guard wrote else { return false }
+        copiedFolders = selection.compactMap(\.folder)
+        copiedFolders.forEach { $0.allowDeferredRead() }
+        return true
     }
 
     @discardableResult
@@ -790,6 +812,7 @@ final class ClipboardLibrary: ObservableObject {
         guard !isPaused else { return }
         let capturedChangeCount = pasteboard.changeCount
         guard capturedChangeCount != lastChangeCount else { return }
+        copiedFolders.removeAll()
         guard !inFlightPollChangeCounts.contains(capturedChangeCount) else { return }
 
         if simulatedPollReadFailures > 0 {

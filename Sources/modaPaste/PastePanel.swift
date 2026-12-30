@@ -355,6 +355,7 @@ private struct PastePanelListColumn: View {
 
     @State private var matches: [PasteSearchMatch] = []
     @State private var selectedID: UUID?
+    @State private var dragSelection: Set<UUID> = []
     @State private var showPreview = true
     @State private var query = ""
     @State private var filter: PasteFilter = .all
@@ -364,6 +365,7 @@ private struct PastePanelListColumn: View {
         PastePanelListHost(
             matches: matches,
             selectedID: selectedID,
+            dragSelection: dragSelection,
             query: query,
             filter: filter,
             isPaused: isPaused,
@@ -378,6 +380,7 @@ private struct PastePanelListColumn: View {
         .onAppear { syncFromController() }
         .onReceive(controller.$displayedMatches) { matches = $0 }
         .onReceive(controller.$selectedID) { selectedID = $0 }
+        .onReceive(controller.$dragSelection) { dragSelection = $0 }
         .onReceive(controller.$showPreview) { showPreview = $0 }
         .onReceive(controller.$query) { query = $0 }
         .onReceive(controller.$filter) { filter = $0 }
@@ -437,6 +440,7 @@ private struct PastePanelPreviewColumn: View {
 private struct PastePanelListHost: View {
     let matches: [PasteSearchMatch]
     let selectedID: UUID?
+    let dragSelection: Set<UUID>
     let query: String
     let filter: PasteFilter
     let isPaused: Bool
@@ -484,14 +488,15 @@ private struct PastePanelListHost: View {
             PasteRow(
                 item: item,
                 index: index,
-                selected: item.id == selectedID,
+                selected: dragSelection.isEmpty ? item.id == selectedID : dragSelection.contains(item.id),
                 card: shelf,
                 highlightRanges: match.highlightRanges,
                 matchedTitle: match.matchedTitle,
                 controller: controller,
                 library: library,
                 onSelectFromPointer: {
-                    guard pointerTracker.movedRecently else { return }
+                    guard pointerTracker.movedRecently, controller.dragSelection.isEmpty,
+                          NSEvent.modifierFlags.isDisjoint(with: [.shift, .command]) else { return }
                     if controller.selectedID != item.id {
                         controller.selectedID = item.id
                     }
@@ -777,7 +782,15 @@ private struct PasteRow: View {
         }
         .contentShape(shape)
         .onTapGesture {
-            controller.paste(item)
+            controller.clickHistory(item, modifiers: NSEvent.modifierFlags)
+        }
+        .overlay {
+            ShelfDragArea(click: { controller.clickHistory(item, modifiers: $0) }) { view, event in
+                let shelf = controller.dropShelf
+                shelf.beginDrag(shelf.historyItems(for: item), fromShelf: false, view: view, event: event)
+            }
+            .padding(.top, card ? 32 : 0)
+            .padding(.trailing, card ? 0 : 92)
         }
         .onHover { isHovering in
             hovered = isHovering
@@ -1081,6 +1094,15 @@ private struct PasteRow: View {
         }
 
         let stackShortcut = controller.hotKeys.bindings[.togglePasteStack].map { " (\($0.display))" } ?? ""
+        Button {
+            let shelf = controller.dropShelf
+            if shelf.append(shelf.historyItems(for: item)) {
+                controller.closePanel()
+                shelf.show()
+            }
+        } label: {
+            Label(tr("加入暂存架", "Add to Drop Shelf"), systemImage: "tray.and.arrow.down")
+        }
         Button {
             controller.enqueueToPasteStack(item)
         } label: {
