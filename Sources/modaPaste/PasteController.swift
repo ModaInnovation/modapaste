@@ -577,6 +577,14 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         item.button?.action = #selector(statusClicked(_:))
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         item.button?.toolTip = "modaPaste"
+        // 菜单只在右键时生成。图标被 modaBar 隐藏或使用旁白时收不到右键，通过这个操作直接打开。
+        // 辅助功能读取的是按钮的 cell，设在按钮上无效。名称由 modaBar 识别，改动时两边同步。
+        item.button?.cell?.setAccessibilityCustomActions([
+            NSAccessibilityCustomAction(name: tr("显示菜单", "Show menu")) { [weak self] in
+                MainActor.assumeIsolated { self?.showStatusMenu() }
+                return true
+            },
+        ])
         status = item
     }
 
@@ -627,13 +635,17 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
     @objc private func statusClicked(_ sender: NSStatusBarButton) {
         if NSApp.currentEvent?.type == .rightMouseUp {
-            closePanel()
-            let menu = makeStatusMenu()
-            let point = CGPoint(x: sender.bounds.midX, y: sender.bounds.minY - 4)
-            menu.popUp(positioning: nil, at: point, in: sender)
+            showStatusMenu()
         } else {
             togglePanel(source: .menuBar)
         }
+    }
+
+    private func showStatusMenu() {
+        guard let button = status?.button else { return }
+        closePanel()
+        let point = CGPoint(x: button.bounds.midX, y: button.bounds.minY - 4)
+        makeStatusMenu().popUp(positioning: nil, at: point, in: button)
     }
 
     @objc private func showPanelFromMenu() {
