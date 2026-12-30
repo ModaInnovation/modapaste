@@ -355,6 +355,7 @@ private struct PastePanelListColumn: View {
 
     @State private var matches: [PasteSearchMatch] = []
     @State private var selectedID: UUID?
+    @State private var dragSelection: Set<UUID> = []
     @State private var showPreview = true
     @State private var query = ""
     @State private var filter: PasteFilter = .all
@@ -364,6 +365,7 @@ private struct PastePanelListColumn: View {
         PastePanelListHost(
             matches: matches,
             selectedID: selectedID,
+            dragSelection: dragSelection,
             query: query,
             filter: filter,
             isPaused: isPaused,
@@ -378,6 +380,7 @@ private struct PastePanelListColumn: View {
         .onAppear { syncFromController() }
         .onReceive(controller.$displayedMatches) { matches = $0 }
         .onReceive(controller.$selectedID) { selectedID = $0 }
+        .onReceive(controller.$dragSelection) { dragSelection = $0 }
         .onReceive(controller.$showPreview) { showPreview = $0 }
         .onReceive(controller.$query) { query = $0 }
         .onReceive(controller.$filter) { filter = $0 }
@@ -437,6 +440,7 @@ private struct PastePanelPreviewColumn: View {
 private struct PastePanelListHost: View {
     let matches: [PasteSearchMatch]
     let selectedID: UUID?
+    let dragSelection: Set<UUID>
     let query: String
     let filter: PasteFilter
     let isPaused: Bool
@@ -484,14 +488,16 @@ private struct PastePanelListHost: View {
             PasteRow(
                 item: item,
                 index: index,
-                selected: item.id == selectedID,
+                focused: dragSelection.isEmpty && item.id == selectedID,
+                selectedForDrag: dragSelection.contains(item.id),
                 card: shelf,
                 highlightRanges: match.highlightRanges,
                 matchedTitle: match.matchedTitle,
                 controller: controller,
                 library: library,
                 onSelectFromPointer: {
-                    guard pointerTracker.movedRecently else { return }
+                    guard pointerTracker.movedRecently, controller.dragSelection.isEmpty,
+                          NSEvent.modifierFlags.isDisjoint(with: [.shift, .command]) else { return }
                     if controller.selectedID != item.id {
                         controller.selectedID = item.id
                     }
@@ -707,7 +713,8 @@ struct PastePanelQuickLookHost: View {
 private struct PasteRow: View {
     let item: PasteItem
     let index: Int
-    let selected: Bool
+    let focused: Bool
+    let selectedForDrag: Bool
     let card: Bool
     let highlightRanges: [Range<String.Index>]
     let matchedTitle: String
@@ -720,6 +727,9 @@ private struct PasteRow: View {
     @ViewState private var thumbnailImage: NSImage?
     @ViewState private var sourceIcon: NSImage?
     @ViewState private var fileIcon: NSImage?
+
+    private var selected: Bool { focused || selectedForDrag }
+    private var onAccent: Bool { selected && !card }
 
     private var pinTitle: String {
         item.isPinned ? tr("取消置顶", "Unpin") : tr("置顶", "Pin")
@@ -735,7 +745,6 @@ private struct PasteRow: View {
 
     private var highlightedTitle: AttributedString {
         let title = rowTitle
-        let onAccent = selected && !card
         var attr = AttributedString(title)
         guard matchedTitle == title else { return attr }
         for range in highlightRanges where range.lowerBound >= title.startIndex && range.upperBound <= title.endIndex {
@@ -772,12 +781,20 @@ private struct PasteRow: View {
         .clipShape(shape)
         .overlay {
             if card {
-                shape.strokeBorder(selected ? ModaTheme.accentFill : ModaTheme.separator, lineWidth: selected ? 3 : 1)
+                shape.strokeBorder(selected ? ModaTheme.accent : ModaTheme.separator, lineWidth: selected ? 2 : 1)
             }
         }
         .contentShape(shape)
         .onTapGesture {
-            controller.paste(item)
+            controller.clickHistory(item, modifiers: NSEvent.modifierFlags)
+        }
+        .overlay {
+            ShelfDragArea(click: { controller.clickHistory(item, modifiers: $0) }) { view, event in
+                let shelf = controller.dropShelf
+                shelf.beginDrag(shelf.historyItems(for: item), fromShelf: false, view: view, event: event)
+            }
+            .padding(.top, card ? 32 : 0)
+            .padding(.trailing, card ? 0 : 92)
         }
         .onHover { isHovering in
             hovered = isHovering
@@ -854,12 +871,12 @@ private struct PasteRow: View {
 
     @ViewBuilder
     private var pinAndTime: some View {
-        let quiet = selected ? Color.white.opacity(0.85) : ModaTheme.textTertiary
+        let quiet = onAccent ? Color.white.opacity(0.85) : ModaTheme.textTertiary
         if item.isPinned || hovered || selected {
             Button(action: onTogglePin) {
                 Image(systemName: item.isPinned ? "pin.fill" : "pin")
                     .font(.system(size: 10, weight: item.isPinned ? .semibold : .regular))
-                    .foregroundStyle(selected ? Color.white : item.isPinned ? ModaTheme.accentText : ModaTheme.textTertiary)
+                    .foregroundStyle(onAccent ? Color.white : item.isPinned ? ModaTheme.accentText : ModaTheme.textTertiary)
                     .frame(width: 18, height: 18)
                     .contentShape(Rectangle())
             }
@@ -880,7 +897,7 @@ private struct PasteRow: View {
         if index < 9 {
             Text(verbatim: "⌘\(index + 1)")
                 .font(.system(size: 10, weight: .medium, design: .rounded))
-                .foregroundStyle(selected && !card ? Color.white : ModaTheme.textTertiary)
+                .foregroundStyle(onAccent ? Color.white : ModaTheme.textTertiary)
                 .accessibilityHidden(true)
         }
     }
@@ -895,14 +912,20 @@ private struct PasteRow: View {
                 }
                 Text(item.kind.title)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(selected ? Color.white : ModaTheme.textPrimary)
+                    .foregroundStyle(ModaTheme.textPrimary)
+                if selectedForDrag {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(ModaTheme.accent)
+                        .accessibilityHidden(true)
+                }
                 Spacer(minLength: 4)
                 pinAndTime
             }
             .lineLimit(1)
             .padding(.horizontal, 10)
             .frame(height: 32)
-            .background(selected ? ModaTheme.accentFill : ModaTheme.surfaceWell)
+            .background(ModaTheme.surfaceWell)
 
             cardBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1048,7 +1071,7 @@ private struct PasteRow: View {
     private var kindSymbolFallback: some View {
         Image(systemName: item.kind.symbol)
             .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(selected ? Color.white : ModaTheme.textSecondary)
+            .foregroundStyle(onAccent ? Color.white : ModaTheme.textSecondary)
             .frame(width: 18, height: 18)
     }
 
@@ -1081,6 +1104,15 @@ private struct PasteRow: View {
         }
 
         let stackShortcut = controller.hotKeys.bindings[.togglePasteStack].map { " (\($0.display))" } ?? ""
+        Button {
+            let shelf = controller.dropShelf
+            if shelf.append(shelf.historyItems(for: item)) {
+                controller.closePanel()
+                shelf.show()
+            }
+        } label: {
+            Label(tr("加入暂存架", "Add to Drop Shelf"), systemImage: "tray.and.arrow.down")
+        }
         Button {
             controller.enqueueToPasteStack(item)
         } label: {

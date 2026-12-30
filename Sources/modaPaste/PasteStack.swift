@@ -21,19 +21,27 @@ final class PasteStack: ObservableObject {
             if isActive != oldValue { onStatusChange?() }
         }
     }
-    @Published private(set) var items: [PasteItem] = [] {
+    struct Entry {
+        let id = UUID()
+        let item: PasteItem
+        let shelf: ShelfItem?
+    }
+
+    @Published private var queue: [Entry] = [] {
         didSet {
-            if items.count != oldValue.count { onStatusChange?() }
+            if queue.count != oldValue.count { onStatusChange?() }
         }
     }
     @Published var order: PasteStackOrder = .fifo
 
-    var count: Int { items.count }
-    var isEmpty: Bool { items.isEmpty }
-    var nextItem: PasteItem? { order == .fifo ? items.first : items.last }
+    var items: [PasteItem] { queue.map(\.item) }
+    var count: Int { queue.count }
+    var isEmpty: Bool { queue.isEmpty }
+    var nextEntry: Entry? { order == .fifo ? queue.first : queue.last }
+    var nextItem: PasteItem? { nextEntry?.item }
 
     func upcomingItems(limit: Int) -> [PasteItem] {
-        order == .fifo ? Array(items.prefix(limit)) : Array(items.suffix(limit).reversed())
+        order == .fifo ? queue.prefix(limit).map(\.item) : queue.suffix(limit).reversed().map(\.item)
     }
 
     static func allowsEnqueue(
@@ -56,10 +64,20 @@ final class PasteStack: ObservableObject {
 
     func activate() { isActive = true }
     func cancel() { reset() }
-    func reset() { isActive = false; items.removeAll() }
-    func clear() { items.removeAll() }
-    func remove(id: UUID) { items.removeAll { $0.id == id } }
-    func prune(keeping validIDs: Set<UUID>) { items.removeAll { !validIDs.contains($0.id) } }
+    func reset() { isActive = false; queue.removeAll() }
+    func clear() { queue.removeAll() }
+    func remove(id: UUID) { queue.removeAll { $0.item.id == id } }
+    func prune(keeping validIDs: Set<UUID>) {
+        queue.removeAll { $0.shelf == nil && !validIDs.contains($0.item.id) }
+    }
+
+    func enqueueShelf(_ selection: [ShelfItem], library: ClipboardLibrary) -> Bool {
+        guard !selection.isEmpty, count + selection.count <= Self.maxItemCount,
+              selection.allSatisfy({ $0.isAvailable && library.allowsTransfer($0.item) }) else { return false }
+        isActive = true
+        queue.append(contentsOf: selection.map { Entry(item: $0.item, shelf: $0) })
+        return true
+    }
 
     @discardableResult
     func enqueue(_ item: PasteItem, filterSensitiveContent: Bool = true, ignoreSecrets: Bool = true, customIgnoredBundleIDs: Set<String> = []) -> Bool {
@@ -67,8 +85,8 @@ final class PasteStack: ObservableObject {
             return false
         }
         isActive = true
-        if items.count >= Self.maxItemCount { items.removeFirst() }
-        items.append(item)
+        if queue.count >= Self.maxItemCount { queue.removeFirst() }
+        queue.append(Entry(item: item, shelf: nil))
         return true
     }
 
@@ -80,15 +98,14 @@ final class PasteStack: ObservableObject {
 
     @discardableResult
     func dequeueNext() -> PasteItem? {
-        guard !items.isEmpty else { return nil }
-        let next = order == .fifo ? items.removeFirst() : items.removeLast()
-        if items.isEmpty { isActive = false }
+        guard let next = skipNext() else { return nil }
+        if isEmpty { isActive = false }
         return next
     }
 
     @discardableResult
     func skipNext() -> PasteItem? {
-        guard !items.isEmpty else { return nil }
-        return order == .fifo ? items.removeFirst() : items.removeLast()
+        guard !queue.isEmpty else { return nil }
+        return (order == .fifo ? queue.removeFirst() : queue.removeLast()).item
     }
 }

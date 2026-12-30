@@ -47,6 +47,53 @@ private final class MockHotKeyBackend: HotKeyRegistrationBackend {
 @Suite("modaPaste HotKey & Permissions")
 struct HotKeyAndPermissionsTests {
     @MainActor
+    @Test("暂存架与历史混合入栈，切换前台应用后连续按 ⌘V 按序粘贴")
+    func shelfCommandV() async throws {
+        let suite = "modaPaste.tests.shelf.commandV.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        let store = try HistoryStore(directoryURL: directory, inMemory: true)
+        let board = NSPasteboard.withUniqueName()
+        defer {
+            board.releaseGlobally()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let library = ClipboardLibrary(defaults: defaults, store: store, pasteboard: board)
+        await library.waitForStartupLoad()
+        let backend = MockHotKeyBackend()
+        var pid: pid_t = 7777
+        var values: [String] = []
+        let controller = PasteController(
+            library: library, defaults: defaults, postEventPreflight: { true },
+            pasteCommandSender: { target in
+                #expect(target == 8888)
+                values.append(board.string(forType: .string) ?? "")
+                library.pollOnce()
+                return nil
+            },
+            stackCommandVBackend: backend, toastPresenter: { _, _ in }, frontmostPIDProvider: { pid }
+        )
+        let stack = controller.pasteStack
+        stack.onStatusChange = { [weak controller] in controller?.updateStackCommandV() }
+        stack.order = .lifo
+        let shelf = controller.dropShelf
+        #expect(shelf.append([.text("Alpha", bundleID: nil), .text("Beta", bundleID: nil)]))
+        shelf.enqueue()
+        shelf.clear()
+        library.add(PasteItem(kind: .text, text: "Gamma"), notifyCapture: true)
+        pid = 8888
+        controller.updateStackCommandV()
+        let press = try #require(backend.onHotKey)
+        for _ in 0..<3 { press(StackCommandV.combo.id) }
+        await controller.waitForPendingPaste()
+        #expect(values == ["Gamma", "Beta", "Alpha"])
+        #expect(stack.isEmpty && !backend.handlerInstalled)
+        #expect(library.items.map(\.text) == ["Gamma"] && library.pendingIngestCount == 0)
+        await library.waitForPendingStoreWork()
+    }
+
+    @MainActor
     @Test("Command-V targets the foreground app, serializes rapid presses and releases on an empty stack")
     func stackCommandV() async throws {
         let suite = "modaPaste.tests.commandV.\(UUID().uuidString)"
