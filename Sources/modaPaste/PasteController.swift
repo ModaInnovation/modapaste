@@ -199,7 +199,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     @Published var automaticShelf: Bool {
         didSet {
             defaults.set(automaticShelf, forKey: DropShelf.automaticKey)
-            if automaticShelf { dropShelf.monitor.start(dropShelf) } else { dropShelf.monitor.stop() }
+            dropShelf.updateMonitoring()
         }
     }
     let stackCommandV: StackCommandV
@@ -459,7 +459,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         makeStatusItem()
         Task.detached(priority: .utility) { ShelfFolder.cleanAbandonedFolders() }
-        if automaticShelf { dropShelf.monitor.start(dropShelf) }
+        dropShelf.updateMonitoring()
         observePasteStack()
         buildMainMenu()
         library.start()
@@ -773,17 +773,12 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             selectedID = results.first?.id
             pendingRevealFallback = nil
             searchScrollTick &+= 1
-        } else if let fallback = pendingRevealFallback {
-            pendingRevealFallback = nil
-            if !results.contains(where: { $0.id == selectedID }) {
-                selectedID = results.isEmpty ? nil : results[min(fallback, results.count - 1)].id
-            }
-            lastKeyboardNavigationTick &+= 1
-        } else {
-            syncSelection(in: results)
         }
-        syncQuickLookState()
-        if !dragSelection.isEmpty { dragSelection.formIntersection(results.map(\.id)) }
+        syncSelection(in: results)
+        if pendingRevealFallback != nil {
+            pendingRevealFallback = nil
+            lastKeyboardNavigationTick &+= 1
+        }
     }
 
     func historySelection(for item: PasteItem) -> [PasteItem] {
@@ -805,10 +800,13 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func selectedIndex(in results: [PasteItem]) -> Int? {
-        if let selectedID, let index = results.firstIndex(where: { $0.id == selectedID }) {
+        if let selectedID, dragSelection.isEmpty || dragSelection.contains(selectedID),
+           let index = results.firstIndex(where: { $0.id == selectedID }) {
             return index
         }
-        return results.isEmpty ? nil : 0
+        // 多选时键盘只能作用于高亮项。选区耗尽后才回到原位置的相邻项。
+        if !dragSelection.isEmpty { return results.firstIndex { dragSelection.contains($0.id) } }
+        return results.isEmpty ? nil : min(pendingRevealFallback ?? 0, results.count - 1)
     }
 
     func selectedItem(in results: [PasteItem]) -> PasteItem? {
@@ -817,10 +815,12 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
     func syncSelection(in results: [PasteItem]) {
         syncQuickLookState()
-        if let selectedID, results.contains(where: { $0.id == selectedID }) {
-            return
+        if !dragSelection.isEmpty {
+            let visible = dragSelection.intersection(results.map(\.id))
+            if visible != dragSelection { dragSelection = visible }
         }
-        selectedID = results.first?.id
+        let next = selectedItem(in: results)?.id
+        if selectedID != next { selectedID = next }
     }
 
     func syncQuickLookState() {

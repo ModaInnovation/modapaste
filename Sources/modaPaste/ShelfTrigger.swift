@@ -40,9 +40,22 @@ final class ShelfDragMonitor {
     private var monitor: Any?
     private let board = NSPasteboard(name: .drag)
     private var initialCount: Int?
+    private var initialWindow: CGWindowID = kCGNullWindowID
+    private var initialBundleID: String?
     private var trigger = ShelfTrigger()
     private var presentedScreen: NSScreen?
     private weak var shelf: DropShelf?
+
+    // 按下时的窗口可能是非激活浮窗。只在拖入时查询这个窗口的所属进程。
+    var sourceBundleID: String? {
+        guard initialWindow != kCGNullWindowID,
+              let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, initialWindow) as? [[String: Any]],
+              let pid = windows.first?[kCGWindowOwnerPID as String] as? pid_t,
+              let source = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else {
+            return initialBundleID
+        }
+        return source
+    }
 
     func start(_ shelf: DropShelf) {
         guard monitor == nil else { return }
@@ -59,13 +72,21 @@ final class ShelfDragMonitor {
         endDrag()
     }
 
+    func beginDrag(window: CGWindowID, frontmostBundleID: String?) {
+        endDrag()
+        initialWindow = window
+        initialBundleID = frontmostBundleID
+        initialCount = board.changeCount
+    }
+
     private func handle(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown:
-            endDrag()
-            initialCount = board.changeCount
+            let window = event.cgEvent?.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent) ?? 0
+            beginDrag(window: CGWindowID(exactly: window) ?? kCGNullWindowID,
+                      frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
         case .leftMouseDragged:
-            guard let initialCount, board.changeCount != initialCount,
+            guard shelf?.automatic == true, let initialCount, board.changeCount != initialCount,
                   board.availableType(from: ShelfItem.dragTypes) != nil else { return }
             moved(to: NSEvent.mouseLocation)
         case .leftMouseUp:
@@ -75,7 +96,8 @@ final class ShelfDragMonitor {
     }
 
     func moved(to point: CGPoint) {
-        guard monitor != nil, let screen = ModaFloatingPanel.activeScreen(for: point), presentedScreen != screen,
+        guard monitor != nil, shelf?.automatic == true,
+              let screen = ModaFloatingPanel.activeScreen(for: point), presentedScreen != screen,
               trigger.moved(to: point, at: ProcessInfo.processInfo.systemUptime, screen: screen.frame) else { return }
         presentedScreen = screen
         trigger = ShelfTrigger()
@@ -85,6 +107,8 @@ final class ShelfDragMonitor {
     func endDrag() {
         if presentedScreen != nil { shelf?.finishAutomaticPresentation() }
         initialCount = nil
+        initialWindow = kCGNullWindowID
+        initialBundleID = nil
         presentedScreen = nil
         trigger = ShelfTrigger()
     }

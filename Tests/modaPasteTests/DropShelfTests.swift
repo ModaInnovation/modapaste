@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Foundation
 import Testing
 @testable import modaPaste
@@ -23,6 +24,86 @@ struct DropShelfTests {
                                          toastPresenter: { _, _ in })
         try await body(controller, board, directory)
         await library.waitForPendingStoreWork()
+    }
+
+    @Test("卡片和列表中连续删除 A、C，键盘目标始终落在高亮项上", arguments: [PanelPlacementPreference.bottom, .center])
+    func deleteSelection(placement: PanelPlacementPreference) async throws {
+        try await withController { controller, _, _ in
+            controller.panelPlacement = placement
+            let rows = ["A", "B", "C"].enumerated().map { index, text in
+                PasteItem(kind: .text, text: text, createdAt: Date(timeIntervalSince1970: Double(3 - index)))
+            }
+            for row in rows { controller.library.add(row) }
+            await controller.waitForPendingSearch()
+            let results = controller.currentMatches()
+            try #require(results.map(\.text) == ["A", "B", "C"])
+            controller.clickHistory(results[0], modifiers: .command)
+            controller.clickHistory(results[2], modifiers: .command)
+            #expect(controller.dragSelection == [rows[0].id, rows[2].id])
+
+            @MainActor func delete() async {
+                #expect(controller.handleKeyCommand(keyCode: UInt16(kVK_Delete), modifiers: .command, hasMarkedText: false))
+                await controller.waitForPendingSearch()
+            }
+            await delete()
+            #expect(controller.currentMatches().map(\.text) == ["B", "C"])
+            #expect(controller.dragSelection == [rows[2].id])
+            #expect(controller.selectedID == rows[2].id)
+            #expect(controller.selectedItem(in: controller.currentMatches())?.id == rows[2].id)
+            await delete()
+            #expect(controller.library.items.map(\.text) == ["B"])
+            #expect(controller.dragSelection.isEmpty && controller.selectedID == rows[1].id)
+
+            controller.togglePin(rows[1])
+            await controller.waitForPendingSearch()
+            controller.clickHistory(rows[1], modifiers: .command)
+            await delete()
+            #expect(controller.library.items.first?.isPinned == true)
+        }
+    }
+
+    @Test("跨应用拖放按起点过滤，抬起、取消和后续拖动不会串用来源")
+    func dropOrigin() async throws {
+        _ = NSApplication.shared
+        try await withController { controller, board, _ in
+            let shelf = controller.dropShelf
+            let ignored = "com.modainnovation.modashot"
+            let allowed = "com.example.Drawing"
+            controller.library.addIgnoredBundleID(ignored)
+            let drag = ExternalDrag()
+            defer { drag.draggingPasteboard.releaseGlobally() }
+            let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+            drag.draggingPasteboard.setData(png, forType: .png)
+            let before = board.changeCount
+            shelf.monitor.beginDrag(window: kCGNullWindowID, frontmostBundleID: ignored)
+            #expect(shelf.draggingEntered(drag) == .copy)
+            shelf.monitor.endDrag()
+            #expect(!shelf.performDragOperation(drag))
+            shelf.draggingEnded(drag)
+            #expect(shelf.items.isEmpty && controller.pasteStack.isEmpty && board.changeCount == before)
+
+            shelf.monitor.beginDrag(window: kCGNullWindowID, frontmostBundleID: ignored)
+            _ = shelf.draggingEntered(drag)
+            shelf.draggingExited(drag)
+            shelf.draggingEnded(drag)
+            #expect(shelf.monitor.sourceBundleID == nil)
+
+            shelf.monitor.beginDrag(window: kCGNullWindowID, frontmostBundleID: allowed)
+            _ = shelf.draggingEntered(drag)
+            #expect(shelf.performDragOperation(drag))
+            shelf.draggingEnded(drag)
+            #expect(shelf.items.map(\.item.sourceBundleID) == [allowed])
+            shelf.copySelection()
+            shelf.enqueue()
+            #expect(board.data(forType: .png) == png && controller.pasteStack.count == 1)
+
+            drag.draggingPasteboard.setString(ignored, forType: PrivacyPolicy.sourcePasteboardType)
+            shelf.monitor.beginDrag(window: kCGNullWindowID, frontmostBundleID: allowed)
+            _ = shelf.draggingEntered(drag)
+            #expect(!shelf.performDragOperation(drag))
+            shelf.draggingEnded(drag)
+            #expect(shelf.items.count == 1)
+        }
     }
 
     @Test("跨屏边缘、连续摇动和普通单向移动")
@@ -175,4 +256,26 @@ struct DropShelfTests {
             #expect(shelf.items.isEmpty && controller.pasteStack.isEmpty)
         }
     }
+}
+
+private final class ExternalDrag: NSObject, NSDraggingInfo {
+    let draggingPasteboard = NSPasteboard.withUniqueName()
+    let draggingSource: Any? = nil
+    let draggingSourceOperationMask: NSDragOperation = .copy
+    let draggingDestinationWindow: NSWindow? = nil
+    let draggingLocation = NSPoint.zero
+    let draggedImageLocation = NSPoint.zero
+    let draggedImage: NSImage? = nil
+    let draggingSequenceNumber = 1
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+    let springLoadingHighlight: NSSpringLoadingHighlight = .none
+    func resetSpringLoading() {}
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    func enumerateDraggingItems(
+        options: NSDraggingItemEnumerationOptions = [], for view: NSView?, classes classArray: [AnyClass],
+        searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:],
+        using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
+    ) {}
 }

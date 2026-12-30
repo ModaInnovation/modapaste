@@ -14,7 +14,8 @@ final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingD
     private var automaticPresentation = false
     private var generation = 0
     private var drag: (items: [ShelfItem], fromShelf: Bool)?
-    private var dropSource: NSRunningApplication?
+    private var focusTarget: NSRunningApplication?
+    private var incomingBundleID: String?
     private var anchor: UUID?
     @Published private(set) var items: [ShelfItem] = []
     @Published private(set) var selection: Set<UUID> = []
@@ -33,6 +34,13 @@ final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingD
         selection.isEmpty ? items : items.filter { selection.contains($0.id) }
     }
 
+    var automatic: Bool { controller?.automaticShelf == true }
+
+    func updateMonitoring() {
+        // 手动打开时也要记录拖动起点，关闭自动呼出只影响手势触发。
+        if automatic || panel != nil { monitor.start(self) } else { monitor.stop() }
+    }
+
     func show(near point: CGPoint = NSEvent.mouseLocation, automatic: Bool = false) {
         guard let screen = ModaFloatingPanel.activeScreen(for: point) else { return }
         if panel == nil {
@@ -45,6 +53,7 @@ final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingD
             panel.alphaValue = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.96
             panel.shelf = self
             self.panel = panel
+            updateMonitoring()
         }
         guard let panel else { return }
         panel.allowsKeyFocus = !automatic || panel.isKeyWindow
@@ -70,7 +79,9 @@ final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingD
         preview = nil
         panel?.dismiss()
         panel = nil
-        dropSource = nil
+        focusTarget = nil
+        incomingBundleID = nil
+        if !automatic { monitor.stop() }
         targeted = false
         automaticPresentation = false
     }
@@ -203,7 +214,9 @@ final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingD
 
     func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard sender.draggingSourceOperationMask.contains(.copy), drag?.fromShelf != true else { return [] }
-        dropSource = NSWorkspace.shared.frontmostApplication
+        focusTarget = NSWorkspace.shared.frontmostApplication
+        // 跨应用拖放的 draggingSource 为空，且全局鼠标抬起事件可能先于实际接收。
+        incomingBundleID = sender.draggingSource == nil ? monitor.sourceBundleID : Bundle.main.bundleIdentifier
         targeted = true
         return .copy
     }
@@ -211,16 +224,18 @@ final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingD
     func draggingExited(_ sender: NSDraggingInfo?) {
         restoreDropFocus()
         targeted = false
-        dropSource = nil
+        focusTarget = nil
+        incomingBundleID = nil
     }
 
     func draggingEnded(_ sender: NSDraggingInfo) {
         draggingExited(sender)
+        monitor.endDrag()
     }
 
     // AppKit 可能在拖动悬停时激活接收方，及时将焦点交还给进入暂存架前的应用。
     @objc private func restoreDropFocus() {
-        guard NSApp.isActive, let source = dropSource, source != .current, !source.isTerminated else { return }
+        guard NSApp.isActive, let source = focusTarget, source != .current, !source.isTerminated else { return }
         NSApp.yieldActivation(to: source)
         source.activate(from: .current, options: [])
     }
@@ -228,8 +243,7 @@ final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingD
     func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         targeted = false
         if let drag { return !drag.fromShelf && append(drag.items) }
-        let source = dropSource ?? NSWorkspace.shared.frontmostApplication
-        return receive(sender.draggingPasteboard, sourceBundleID: source?.bundleIdentifier)
+        return receive(sender.draggingPasteboard, sourceBundleID: incomingBundleID)
     }
 
     func receive(_ board: NSPasteboard, sourceBundleID: String? = nil) -> Bool {
