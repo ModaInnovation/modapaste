@@ -69,7 +69,7 @@ modaPaste automatically classifies and deduplicates (via SHA-256 content hash) e
   - **Format JSON (`⇧⌘J`)**: Validates and pretty-prints JSON with sorted keys and unescaped slashes.
   - **Strip ANSI (`⇧⌘A`)**: Strips terminal ANSI escape sequences before pasting.
   - **Redact & Paste (`⇧⌘R`)**: Detects and redacts embedded secrets before copying or pasting.
-- **Paste Stack**: Queue up to 100 items and paste them sequentially in **FIFO** (First In, default) or **LIFO** (Last In) order. Press `⌥⇧⌘C` globally to start auto-queuing every copy (or press `⌥⇧⌘C` inside the panel to enqueue the selected item), then press `⌥⇧⌘V` to paste the next item. A live count badge appears in the menu bar and panel header, privacy/secret filters still apply when queuing, and the stack resets cleanly on system sleep or screen lock.
+- **Paste Stack**: Queue up to 100 items and paste them sequentially in **FIFO** (First In, default) or **LIFO** (Last In) order. Press `⌥⇧⌘C` globally to start auto-queuing every copy (or press `⌥⇧⌘C` inside the panel to enqueue the selected item). With auto-paste access, press `⌘V` in another app to paste one item at a time. The floating panel shows the available shortcut. When the stack empties or you cancel it, `⌘V` returns to normal. Privacy filters apply when queuing, and the stack resets on system sleep or screen lock.
 
 ### Keyboard Shortcuts
 
@@ -79,7 +79,7 @@ All three global shortcuts are customizable in **Settings → Clipboard** with o
 | :--- | :--- |
 | Open or close clipboard history | `⌥⌘V` |
 | Toggle Paste Stack / add selected item to stack | `⌥⇧⌘C` |
-| Paste next item from Paste Stack | `⌥⇧⌘V` |
+| Paste next item from Paste Stack | `⌘V` with auto-paste access in other apps, or `⌥⇧⌘V` |
 | Move selection | `←` / `→`, `↑` / `↓`, or `⌃P` / `⌃N` |
 | Paste selected item into previous app | `Return` |
 | Paste selected item as plain text | `⇧Return` |

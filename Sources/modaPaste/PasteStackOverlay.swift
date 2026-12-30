@@ -40,6 +40,7 @@ enum PasteStackOverlayPlacement: String, CaseIterable {
 struct PasteStackOverlay: View {
     @ObservedObject var stack: PasteStack
     @ObservedObject var hotKeys: HotKeyCenter<PasteHotKeyAction>
+    @ObservedObject var commandV: StackCommandV
 
     static let rowLimit = 5
     private static let rowHeight: CGFloat = 27
@@ -51,7 +52,9 @@ struct PasteStackOverlay: View {
         return CGSize(width: 268, height: headerHeight + rowHeight * CGFloat(rows) + 2 * padding)
     }
 
-    static func makePanel(stack: PasteStack, hotKeys: HotKeyCenter<PasteHotKeyAction>) -> ModaFloatingPanel {
+    static func makePanel(
+        stack: PasteStack, hotKeys: HotKeyCenter<PasteHotKeyAction>, commandV: StackCommandV
+    ) -> ModaFloatingPanel {
         let panel = ModaFloatingPanel(
             contentSize: size(count: stack.count),
             cornerRadius: PastePanel.panelCornerRadius,
@@ -60,7 +63,7 @@ struct PasteStackOverlay: View {
             dismissOnResignKey: false,
             dismissOnOutsideClick: false
         ) {
-            PasteStackOverlay(stack: stack, hotKeys: hotKeys)
+            PasteStackOverlay(stack: stack, hotKeys: hotKeys, commandV: commandV)
                 .appLocale()
                 .modaAppearance()
         }
@@ -88,14 +91,11 @@ struct PasteStackOverlay: View {
             .frame(height: Self.headerHeight)
 
             if stack.isEmpty {
-                HStack {
-                    Text(tr("复制多项，再逐项粘贴", "Copy several, paste one by one"))
-                        .foregroundStyle(ModaTheme.textSecondary)
-                    Spacer(minLength: 4)
-                    shortcut
-                }
-                .padding(.horizontal, 7)
-                .frame(height: Self.rowHeight)
+                Text(tr("复制多项，再逐项粘贴", "Copy several, paste one by one"))
+                    .foregroundStyle(ModaTheme.textSecondary)
+                    .padding(.horizontal, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: Self.rowHeight)
             } else {
                 // 同一条历史记录可以多次入栈，以粘贴顺序区分各行。
                 let items = stack.upcomingItems(limit: Self.rowLimit)
@@ -112,7 +112,9 @@ struct PasteStackOverlay: View {
 
     @ViewBuilder
     private var shortcut: some View {
-        if let combo = hotKeys.bindings[.pasteNextFromStack] {
+        if commandV.targetPID != nil {
+            KeyCap(text: StackCommandV.combo.display, compact: true).fixedSize()
+        } else if let combo = hotKeys.bindings[.pasteNextFromStack] {
             KeyCap(text: combo.display, compact: true).fixedSize()
         }
     }

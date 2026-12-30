@@ -406,7 +406,7 @@ struct HUDKeyboardAndFlowTests {
                 openSettingsCalls += 1
                 return true
             },
-            pasteCommandSender: {
+            pasteCommandSender: { _ in
                 pasteCommandCalls += 1
                 return nil
             },
@@ -571,7 +571,7 @@ struct HUDKeyboardAndFlowTests {
             hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
             defaults: defaults,
             postEventPreflight: { true },
-            pasteCommandSender: {
+            pasteCommandSender: { _ in
                 sentCount += 1
                 return nil
             },
@@ -708,7 +708,7 @@ struct HUDKeyboardAndFlowTests {
             hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
             defaults: defaults,
             postEventPreflight: { true },
-            pasteCommandSender: {
+            pasteCommandSender: { _ in
                 sentCount += 1
                 return nil
             },
@@ -732,7 +732,7 @@ struct HUDKeyboardAndFlowTests {
             hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
             defaults: defaults,
             postEventPreflight: { true },
-            pasteCommandSender: {
+            pasteCommandSender: { _ in
                 sentCount += 1
                 return nil
             },
@@ -763,7 +763,7 @@ struct HUDKeyboardAndFlowTests {
             hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
             defaults: defaults,
             postEventPreflight: { true },
-            pasteCommandSender: {
+            pasteCommandSender: { _ in
                 sentCount += 1
                 return nil
             },
@@ -811,7 +811,7 @@ struct HUDKeyboardAndFlowTests {
             hotKeys: PasteHotKeyAction.makeCenter(defaults: defaults, backend: DummyHotKeyBackend()),
             defaults: defaults,
             postEventPreflight: { true },
-            pasteCommandSender: {
+            pasteCommandSender: { _ in
                 sentCount += 1
                 return nil
             },

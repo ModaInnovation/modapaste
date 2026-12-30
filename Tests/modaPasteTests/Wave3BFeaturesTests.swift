@@ -454,7 +454,7 @@ struct Wave3BFeaturesTests {
             hotKeys: migrated,
             defaults: defaults,
             postEventPreflight: { true },
-            pasteCommandSender: { sent += 1; return nil },
+            pasteCommandSender: { _ in sent += 1; return nil },
             toastPresenter: { _, _ in },
             frontmostPIDProvider: { livePID },
             livePasteTargetProvider: { (livePID, { activated += 1; return true }) },

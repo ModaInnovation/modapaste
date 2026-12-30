@@ -195,6 +195,7 @@ struct ToastNotificationPayload: Equatable {
 final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     let library: ClipboardLibrary
     let pasteStack = PasteStack()
+    let stackCommandV: StackCommandV
     let hotKeys: HotKeyCenter<PasteHotKeyAction>
     let loginItem = LoginItemController()
     let diagnostics: DiagnosticCenter
@@ -275,7 +276,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     private let postEventPreflight: () -> Bool
     private let postEventRequest: () -> Bool
     private let openSettingsURL: (URL) -> Bool
-    private let pasteCommandSender: () -> String?
+    private let pasteCommandSender: (pid_t?) -> String?
     private let toastPresenter: (ToastNotificationPayload, (@MainActor () -> Void)?) -> Void
     private let frontmostPIDProvider: () -> pid_t?
     private let livePasteTargetProvider: (() -> (pid: pid_t, activate: () -> Bool)?)?
@@ -312,7 +313,8 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         postEventPreflight: @escaping () -> Bool = PostEventAccess.preflight,
         postEventRequest: @escaping () -> Bool = PostEventAccess.request,
         openSettingsURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
-        pasteCommandSender: @escaping () -> String? = PasteController.sendPasteCommand,
+        pasteCommandSender: @escaping (pid_t?) -> String? = PasteController.sendPasteCommand,
+        stackCommandVBackend: any HotKeyRegistrationBackend = CarbonHotKeyBackend(),
         toastPresenter: ((ToastNotificationPayload, (@MainActor () -> Void)?) -> Void)? = nil,
         frontmostPIDProvider: @escaping () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
         livePasteTargetProvider: (() -> (pid: pid_t, activate: () -> Bool)?)? = nil,
@@ -326,6 +328,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         self.postEventRequest = postEventRequest
         self.openSettingsURL = openSettingsURL
         self.pasteCommandSender = pasteCommandSender
+        self.stackCommandV = StackCommandV(backend: stackCommandVBackend)
         self.toastPresenter = toastPresenter ?? { payload, action in
             ModaHUD.shared.show(
                 symbol: payload.symbol,
@@ -367,6 +370,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         permissionMonitor.onStatusChanged = { [weak self] kind, previous, newStatus in
             guard kind == .postEvent else { return }
             self?.pasteAccess = newStatus.isGranted
+            self?.updateStackCommandV()
             if newStatus.isGranted {
                 self?.permissionBannerDismissed = false
                 if previous == .waitingForGrant { self?.pasteAccessGrantedWhileWaiting() }
@@ -489,6 +493,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
 
     @objc private func applicationDidActivate(_ notification: Notification) {
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        updateStackCommandV()
         handleExternalAppSwitch(
             to: AppAttribution(app),
             runningApp: app,
@@ -657,6 +662,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         panelShownTick &+= 1
         position(panel, source: source)
         panel.presentPanel()
+        updateStackCommandV()
         repositionStackOverlay()
     }
 
@@ -1003,6 +1009,41 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         executePasteNextFromStack(targetPID: target.pid, activateTarget: target.activate)
     }
 
+    func updateStackCommandV() {
+        guard pasteStack.isActive, !pasteStack.isEmpty, panel?.isVisible != true,
+              let pid = frontmostPIDProvider(), pid != ProcessInfo.processInfo.processIdentifier,
+              postEventPreflight() else {
+            stackCommandV.stop()
+            return
+        }
+        stackCommandV.update(target: pid) { [weak self] target in
+            await self?.pasteStackItemIntoFrontmostApp(target) ?? false
+        }
+    }
+
+    private func pasteStackItemIntoFrontmostApp(_ target: pid_t) async -> Bool {
+        guard let item = pasteStack.nextItem else { return false }
+        let payload = await library.loadPastePayload(for: item)
+        guard !Task.isCancelled, pasteStack.nextItem?.id == item.id else { return false }
+        // 加载图片或文件期间可能已经切换应用。保留队首，等用户再次按键。
+        guard frontmostPIDProvider() == target, postEventPreflight() else {
+            updateStackCommandV()
+            return false
+        }
+        let read = pasteStack.count > 1 ? StackPasteRead() : nil
+        guard library.commitCopy(item, payload: payload, stackRead: read) else {
+            showCopyFailedToast()
+            return false
+        }
+        guard performAutoPasteCommand(kind: item.kind, targetPID: target) else {
+            stackCommandV.stop()
+            return false
+        }
+        pasteStack.dequeueNext()
+        await read?.waitForRead()
+        return true
+    }
+
     func executePasteNextFromStack(targetPID: pid_t?, activateTarget: @escaping () -> Bool) {
         guard let item = pasteStack.dequeueNext() else {
             showBriefToast("square.stack.3d.up", tr("粘贴栈为空", "Paste Stack is empty"), tone: .info); return
@@ -1043,6 +1084,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     func observePasteStack() {
         pasteStack.onStatusChange = { [weak self] in
             guard let self else { return }
+            self.updateStackCommandV()
             self.updateStatusItemStackBadge(count: self.pasteStack.count, isActive: self.pasteStack.isActive)
             guard self.pasteStack.isActive else {
                 self.stackOverlay?.dismiss()
@@ -1050,7 +1092,9 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
                 return
             }
             if self.stackOverlay == nil {
-                self.stackOverlay = PasteStackOverlay.makePanel(stack: self.pasteStack, hotKeys: self.hotKeys)
+                self.stackOverlay = PasteStackOverlay.makePanel(
+                    stack: self.pasteStack, hotKeys: self.hotKeys, commandV: self.stackCommandV
+                )
             }
             self.repositionStackOverlay()
         }
@@ -1389,6 +1433,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func waitForPendingPaste() async {
+        await stackCommandV.waitForPendingPaste()
         await pendingPasteTask?.value
         await pendingAutoPasteTask?.value
     }
@@ -1508,12 +1553,15 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
                 }
                 return
             }
-            self.performAutoPasteCommand(kind: kind, manualToastMessage: manualToastMessage)
+            self.performAutoPasteCommand(kind: kind, targetPID: targetPID, manualToastMessage: manualToastMessage)
         }
     }
 
-    func performAutoPasteCommand(kind: ClipboardKind, manualToastMessage: String? = nil) {
-        if let failureReason = pasteCommandSender() {
+    @discardableResult
+    func performAutoPasteCommand(kind: ClipboardKind, targetPID: pid_t? = nil, manualToastMessage: String? = nil) -> Bool {
+        // 栈快捷键注册期间，所有自动粘贴都直送已确认的目标，避免再次触发全局 ⌘V。
+        let destination = stackCommandV.targetPID == nil ? nil : targetPID
+        if let failureReason = pasteCommandSender(destination) {
             diagnostics.error(
                 category: "paste",
                 event: "auto_paste_failed",
@@ -1527,7 +1575,9 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
             } else {
                 showCopiedManualPasteToast()
             }
+            return false
         }
+        return true
     }
 
     func refreshPasteAccess() {
@@ -1583,6 +1633,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         }
         panel.onDismiss = { [weak self] in
             self?.dismissQuickLook()
+            self?.updateStackCommandV()
             self?.repositionStackOverlay()
         }
         self.panel = panel
@@ -1679,7 +1730,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         panel.setFrame(clamped, display: true, animate: animated)
     }
 
-    nonisolated private static func sendPasteCommand() -> String? {
+    nonisolated private static func sendPasteCommand(to targetPID: pid_t?) -> String? {
         guard let source = CGEventSource(stateID: .hidSystemState) else {
             return "event_source_unavailable"
         }
@@ -1689,8 +1740,13 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         }
         keyDown.flags = .maskCommand
         keyUp.flags = .maskCommand
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
+        if let targetPID {
+            keyDown.postToPid(targetPID)
+            keyUp.postToPid(targetPID)
+        } else {
+            keyDown.post(tap: .cghidEventTap)
+            keyUp.post(tap: .cghidEventTap)
+        }
         return nil
     }
 }
