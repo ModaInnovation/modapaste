@@ -228,6 +228,35 @@ struct Wave3BFeaturesTests {
     // MARK: - Paste Stack
 
     @MainActor
+    @Test("Paste Stack stays on the chosen screen edge and moves above the history shelf")
+    func stackOverlayPlacement() {
+        let screen = CGRect(x: -1440, y: 90, width: 1440, height: 810)
+        let size = PasteStackOverlay.size(count: 100)
+        #expect(size == PasteStackOverlay.size(count: 5))
+        #expect(PasteStackOverlay.size(count: 0) == PasteStackOverlay.size(count: 1))
+        let shelf = PanelPlacementCalculator.frame(
+            size: PastePanel.splitSize, visibleFrame: screen, invocation: .hotkey,
+            preference: .bottom, statusItemFrame: nil, cursorLocation: .zero
+        )
+        for placement in PasteStackOverlayPlacement.allCases {
+            let frame = placement.frame(in: screen, size: size)
+            #expect(screen.contains(frame))
+            switch placement {
+            case .bottomLeft, .left: #expect(frame.minX == screen.minX + 14)
+            case .bottomRight, .right: #expect(frame.maxX == screen.maxX - 14)
+            }
+            switch placement {
+            case .bottomLeft, .bottomRight: #expect(frame.minY == screen.minY + 14)
+            case .left, .right: #expect(frame.midY == screen.midY)
+            }
+            let moved = placement.frame(in: screen, size: size, avoiding: shelf)
+            #expect(screen.contains(moved))
+            #expect(!moved.intersects(shelf))
+            #expect(moved.minX == frame.minX)
+        }
+    }
+
+    @MainActor
     @Test("PasteStack handles FIFO/LIFO, skip, clear, privacy blocking, auto-deactivate, and sleep/lock reset")
     func pasteStackWorkflowAndPrivacy() async throws {
         let suite = "modaPaste.tests.w3b.stack.\(UUID().uuidString)"
@@ -266,6 +295,7 @@ struct Wave3BFeaturesTests {
         #expect(controller.pasteStack.enqueue(b))
         #expect(controller.pasteStack.enqueue(c))
         #expect(controller.pasteStack.count == 3)
+        #expect(controller.pasteStack.upcomingItems(limit: 2).map(\.id) == [a.id, b.id])
         #expect(controller.pasteStack.dequeueNext()?.id == a.id)
         #expect(controller.pasteStack.skipNext()?.id == b.id)
         #expect(controller.pasteStack.dequeueNext()?.id == c.id)
@@ -275,6 +305,7 @@ struct Wave3BFeaturesTests {
         controller.pasteStack.order = .lifo
         #expect(controller.pasteStack.enqueue(a))
         #expect(controller.pasteStack.enqueue(b))
+        #expect(controller.pasteStack.upcomingItems(limit: 2).map(\.id) == [b.id, a.id])
         controller.executePasteNextFromStack(targetPID: nil, activateTarget: { true })
         await controller.waitForPendingPaste()
         #expect(pb.string(forType: .string) == "Second")
@@ -370,6 +401,7 @@ struct Wave3BFeaturesTests {
             PasteHotKeyAction.allCases.map(\.title)
                 + ClipboardTransformKind.allCases.map(\.title)
                 + PasteStackOrder.allCases.map(\.title)
+                + PasteStackOverlayPlacement.allCases.map(\.title)
                 + [QuickLookPreviewModel.make(for: PasteItem(kind: .text, text: "func a() { return 1 }")).kindBadge,
                    QuickLookPreviewModel.make(for: PasteItem(kind: .text, text: "hello")).metricSummary,
                    QuickLookPreviewModel.make(for: PasteItem(kind: .file, text: "a", filePaths: ["/a", "/b"])).metricSummary]

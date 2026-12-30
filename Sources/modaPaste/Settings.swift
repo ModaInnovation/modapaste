@@ -149,6 +149,14 @@ private struct ClipboardPreferences: View {
                 ModaMenuPicker(tr("面板位置", "Panel placement"), selection: $controller.panelPlacement, options: Array(PanelPlacementPreference.allCases)) { $0.title }
             }
             ModaSettingsDivider()
+            ModaSettingRow(tr("粘贴栈浮窗位置", "Paste Stack position"), "square.stack.3d.up") {
+                ModaMenuPicker(
+                    tr("粘贴栈浮窗位置", "Paste Stack position"),
+                    selection: $controller.stackOverlayPlacement,
+                    options: PasteStackOverlayPlacement.allCases
+                ) { $0.title }
+            }
+            ModaSettingsDivider()
             if !controller.usesShelf {
                 ModaSettingRow(
                     tr("显示预览栏", "Show preview pane"),

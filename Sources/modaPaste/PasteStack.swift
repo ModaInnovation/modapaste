@@ -14,13 +14,27 @@ enum PasteStackOrder: String, CaseIterable, Identifiable, Sendable {
 final class PasteStack: ObservableObject {
     static let maxItemCount = 100
 
-    @Published private(set) var isActive = false
-    @Published private(set) var items: [PasteItem] = []
+    // AppKit 调整窗口时会立即布局，须等新值写入后再更新窗口和菜单栏。
+    var onStatusChange: (() -> Void)?
+    @Published private(set) var isActive = false {
+        didSet {
+            if isActive != oldValue { onStatusChange?() }
+        }
+    }
+    @Published private(set) var items: [PasteItem] = [] {
+        didSet {
+            if items.count != oldValue.count { onStatusChange?() }
+        }
+    }
     @Published var order: PasteStackOrder = .fifo
 
     var count: Int { items.count }
     var isEmpty: Bool { items.isEmpty }
     var nextItem: PasteItem? { order == .fifo ? items.first : items.last }
+
+    func upcomingItems(limit: Int) -> [PasteItem] {
+        order == .fifo ? Array(items.prefix(limit)) : Array(items.suffix(limit).reversed())
+    }
 
     static func allowsEnqueue(
         _ item: PasteItem,
