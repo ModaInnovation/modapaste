@@ -3,7 +3,7 @@
   <h1>modaPaste</h1>
   <p>
     <strong>Free, open-source Paste alternative for Apple silicon Macs</strong><br />
-    Local-first clipboard history with instant fuzzy search, pinned items, live preview, Paste Stack, and one-keystroke quick paste.
+    Search local clipboard history, drag a batch between apps with Drop Shelf, or paste items one at a time with Paste Stack.
   </p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
@@ -35,7 +35,7 @@
 
 ## Why modaPaste
 
-macOS only remembers the last thing you copied, while many third-party clipboard managers require subscriptions, sync your clipboard to the cloud, or miss everyday developer workflows:
+Keep the photos, links, and text for a project together while you move between apps.
 
 - **Local-first by design, zero cloud sync**: Clipboard data often contains code, internal URLs, tokens, and screenshots. modaPaste stores everything on your Mac in a private SQLite database (`0600` files, `0700` directory) with no account, no cloud upload, and an optional ephemeral session mode that erases history on quit.
 - **Secret-aware privacy protection out of the box**: Automatically skips concealed/transient pasteboard items, 14 built-in password managers and keychain apps, custom ignored apps, and high-confidence secrets (API keys, PEM private keys, and JWT tokens) by default.
@@ -61,8 +61,17 @@ modaPaste automatically classifies and deduplicates (via SHA-256 content hash) e
 - **Pinned items**: Pin reusable snippets (`⌘P`) to keep them at the top of the list, protect them from accidental deletion (unpin required first), and preserve them during **Clear unpinned items** or capacity trimming.
 - **Quick Look (`Space`)**: Press `Space` (or `⌘Y`) on the selected item for a large preview window with auto pretty-printed JSON, monospace code inspection, image color space (e.g. Display P3 / sRGB), and direct transform actions.
 - **Bottom shelf or list**: Browse history as a row of cards along the bottom of the screen (default), or switch to the list layout centered on screen, near the cursor, or anchored to the menu bar icon, with an optional live preview pane.
-- **Selection first**: The latest item is selected as soon as the panel opens. Use the arrow keys, `Return`, or `Space` right away, and just start typing to search.
-- **Drop Shelf**: Choose **Settings → Clipboard → Drop Shelf → When dragging** to show the shelf beside the pointer as you drag. You can also keep the default shake or screen-edge gesture, or open it manually from the menu bar.
+- **Selection first**: The first card is selected as soon as the panel opens. Use the arrow keys, `Return`, or `Space` right away. Type to search by content or source app. While typing, use `⌘Y` to preview a match.
+
+### Collect across apps with Drop Shelf
+
+1. Press **`⌥⌘V`** and type `Preview` to find photos copied from Preview. Hold **⌘** and click individual cards, or **⇧** and click the end of a range. Checkmarks show which items will move together.
+2. Drag the photos and shake the pointer or move it to a screen edge to open **Drop Shelf**. Drop the photos, then add a file from Finder. To open the shelf beside the pointer as soon as a drag starts, choose **Settings → Clipboard → Drop Shelf → When dragging**. **Manual only** opens it from the menu bar.
+3. Drag **Drag all** into a Mail draft to attach the batch. You can also drag one item or a selection. The shelf removes items after a successful drop. Lock it to reuse them.
+
+For a call sheet, collect the location, time, and props as text. Click the shelf header and press **Return** to add the batch to **Paste Stack**. If you selected shelf rows, Return adds just those rows. By default, the stack follows drop order, even when files from the same drop finish preparing out of order.
+
+The floating panel highlights the next item and shows the remaining count and shortcut. Its default position is the bottom right. Choose from four positions in **Settings → Clipboard**. Locking the screen or putting the Mac to sleep clears both the shelf and the stack.
 
 ### Developer Workflows: Transforms & Paste Stack
 
@@ -70,7 +79,7 @@ modaPaste automatically classifies and deduplicates (via SHA-256 content hash) e
   - **Format JSON (`⇧⌘J`)**: Validates and pretty-prints JSON with sorted keys and unescaped slashes.
   - **Strip ANSI (`⇧⌘A`)**: Strips terminal ANSI escape sequences before pasting.
   - **Redact & Paste (`⇧⌘R`)**: Detects and redacts embedded secrets before copying or pasting.
-- **Paste Stack**: Queue up to 100 items and paste them sequentially in **FIFO** (First In, default) or **LIFO** (Last In) order. Press `⌥⇧⌘C` globally to start auto-queuing every copy (or press `⌥⇧⌘C` inside the panel to enqueue the selected item). With auto-paste access, press `⌘V` in another app to paste one item at a time. The floating panel shows the available shortcut. When the stack empties or you cancel it, `⌘V` returns to normal. Privacy filters apply when queuing, and the stack resets on system sleep or screen lock.
+- **Paste Stack**: Queue up to 100 items and paste them sequentially in **FIFO** (First In, default) or **LIFO** (Last In) order. Press `⌥⇧⌘C` globally to start auto-queuing every copy (or press `⌥⇧⌘C` inside the panel to enqueue the selected item). Close history and focus the first field in another app. With auto-paste access and items in the stack, press `⌘V` once per field, moving the cursor between fields. If the floating panel shows `⌥⇧⌘V` instead, use that shortcut to take the next item. Without auto-paste access, follow it with a regular `⌘V`. When the stack empties or you cancel it, `⌘V` returns to normal. Privacy filters apply when queuing, and the stack resets on system sleep or screen lock.
 
 ### Keyboard Shortcuts
 
@@ -82,7 +91,9 @@ All three global shortcuts are customizable in **Settings → Clipboard** with o
 | Toggle Paste Stack / add selected item to stack | `⌥⇧⌘C` |
 | Paste next item from Paste Stack | `⌘V` with auto-paste access in other apps, or `⌥⇧⌘V` |
 | Move selection | `←` / `→`, `↑` / `↓`, or `⌃P` / `⌃N` |
-| Paste selected item into previous app | `Return` |
+| Paste the focused history item (copy only without auto-paste access) | `Return` |
+| Select individual items / a range for dragging | `⌘`-click / `⇧`-click |
+| Add selected shelf rows or the entire shelf to Paste Stack | `Return` in Drop Shelf |
 | Paste selected item as plain text | `⇧Return` |
 | Quick-paste visible items 1–9 | `⌘1` – `⌘9` |
 | Copy selected item without pasting | `⌘C` |
@@ -110,7 +121,7 @@ Objective comparison of **modaPaste** alongside **Paste** and **Maccy**:
 | **Storage & Sync** | 100% local SQLite + blobs on Mac; zero cloud sync; optional ephemeral session mode | Local + iCloud sync across Mac, iPhone, and iPad | 100% local on Mac; no cloud sync |
 | **Content Types** | Text (plain + RTF/HTML), links, images, files, colors (HEX/RGB/HSL) | Text, links, images, files, colors | Text, images, files |
 | **Search & Organization** | Multi-term fuzzy search + SQLite FTS5, 7 type filters (`Tab`), pinned items, split preview & Quick Look (`⌘Y`) | Keyword search, filters, visual cards, named Pinboards (multiple collections) | Exact, fuzzy, regex, and mixed search modes; pinned items with custom shortcuts; compact list + preview popover |
-| **Queue & Transforms** | Paste Stack (FIFO/LIFO) + Format JSON (`⇧⌘J`), Strip ANSI (`⇧⌘A`), Redact & Paste (`⇧⌘R`) | Paste Stack + plain-text paste | Plain-text paste + macOS Shortcuts integration |
+| **Queue & Transforms** | Drop Shelf, Paste Stack (FIFO/LIFO) + Format JSON (`⇧⌘J`), Strip ANSI (`⇧⌘A`), Redact & Paste (`⇧⌘R`) | Paste Stack + plain-text paste | Plain-text paste + macOS Shortcuts integration |
 | **Privacy Controls** | 14 default password managers + custom ignored apps, concealed/transient markers, default-on API key/JWT/PEM filter, 15-min or indefinite pause | Ignored apps and sensitive-data rules | Respects password manager concealed/transient markers, custom ignored apps & pasteboard types, pause recording |
 | **Platform** | macOS 15 (Sequoia)+, Apple Silicon (native Swift/SwiftUI/AppKit) | macOS 14+, Apple Silicon & Intel (+ iOS/iPadOS) | macOS 14 (Sonoma)+, Apple Silicon & Intel |
 
@@ -123,15 +134,15 @@ Need iCloud sync across iPhone/iPad or multiple named Pinboards? **Paste** is de
 - **macOS 15 (Sequoia) or later**
 - **Apple Silicon** (M1 or newer)
 
+### Install via Moda Hub
+
+Want one place to install and update all Moda apps? Download [Moda Hub](https://modainnovation.com/modahub/download) or browse all releases at [modainnovation.com/downloads](https://modainnovation.com/downloads).
+
 ### Standalone Download
 
 1. Download the latest release from the [modaPaste Download Page](https://modainnovation.com/downloads/modapaste) ([direct DMG](https://modainnovation.com/modapaste/download)) or [GitHub Releases](https://github.com/ModaInnovation/modapaste/releases/latest).
 2. Open the `.dmg` and drag **modaPaste** into **Applications**.
 3. Launch **modaPaste** from **Applications** and press **`⌥⌘V`** to open your clipboard history.
-
-### Install via Moda Hub
-
-Want one place to install and update all Moda apps? Download [Moda Hub](https://modainnovation.com/modahub/download) or browse all releases at [modainnovation.com/downloads](https://modainnovation.com/downloads).
 
 ### Auto-Paste Permission (Optional)
 
@@ -178,7 +189,7 @@ Licensed under the [Apache License 2.0](LICENSE).
 
 | App | What it does | Links |
 | :--- | :--- | :--- |
-| **modaPaste** | Local-first clipboard manager with fuzzy search, pinned items, Paste Stack, and quick paste | [Website](https://modainnovation.com/modapaste) · [GitHub](https://github.com/ModaInnovation/modapaste) |
+| **modaPaste** | Local clipboard history, Drop Shelf, and Paste Stack | [Website](https://modainnovation.com/modapaste) · [GitHub](https://github.com/ModaInnovation/modapaste) |
 | **modaBar** | Menu bar icon manager with search, notch support, and multi-display handling | [Website](https://modainnovation.com/modabar) · [GitHub](https://github.com/ModaInnovation/modabar) |
 | **modaShot** | Native screenshot, scrolling capture, annotation, OCR, GIF, and screen recording tool | [Website](https://modainnovation.com/modashot) · [GitHub](https://github.com/ModaInnovation/modashot) |
 | **modaTile** | Window manager with drag snapping, keyboard shortcuts, custom layouts, and window groups | [Website](https://modainnovation.com/modatile) · [GitHub](https://github.com/ModaInnovation/modatile) |
