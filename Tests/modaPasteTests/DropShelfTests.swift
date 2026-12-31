@@ -106,12 +106,48 @@ struct DropShelfTests {
         }
     }
 
+    @Test("旧版自动显示沿用手势，关闭时保持手动，新选择可以跨启动保存")
+    func triggerSettings() async throws {
+        let suite = "modaPaste.tests.shelf.mode.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(ShelfTriggerMode.load(from: defaults) == .gesture)
+        defaults.set(true, forKey: "modaPaste.autoShowDropShelf")
+        #expect(ShelfTriggerMode.load(from: defaults) == .gesture)
+        defaults.set(false, forKey: "modaPaste.autoShowDropShelf")
+        #expect(ShelfTriggerMode.load(from: defaults) == .manual)
+        try await withController { controller, _, _ in
+            let app = PasteController(library: controller.library, defaults: defaults, postEventPreflight: { false })
+            defer { app.dropShelf.monitor.stop() }
+            #expect(app.shelfTriggerMode == .manual)
+            for mode in ShelfTriggerMode.allCases {
+                app.shelfTriggerMode = mode
+                #expect(ShelfTriggerMode.load(from: defaults) == mode)
+                #expect(app.dropShelf.triggerMode == mode)
+            }
+        }
+    }
+
+    @Test("直接显示在首次拖动时触发并避开指针，手动模式在边缘也不弹出")
+    func immediateTrigger() {
+        let screen = CGRect(x: -1440, y: 200, width: 1440, height: 900)
+        var trigger = ShelfTrigger()
+        let size = CGSize(width: 314, height: 148)
+        for point in [CGPoint(x: -800, y: 600), CGPoint(x: -1, y: 205), CGPoint(x: -1439, y: 1099)] {
+            let immediate = trigger.moved(to: point, at: 0, screen: screen, mode: .onDrag)
+            let manual = trigger.moved(to: point, at: 0, screen: screen, mode: .manual)
+            #expect(immediate && !manual)
+            let frame = ShelfTrigger.frame(near: point, size: size, visibleFrame: screen, mode: .onDrag)
+            #expect(screen.contains(frame) && !frame.contains(point))
+        }
+    }
+
     @Test("跨屏边缘、连续摇动和普通单向移动")
     func trigger() {
         let screen = CGRect(x: -1440, y: 200, width: 1440, height: 900)
         var trigger = ShelfTrigger()
         func move(_ point: CGPoint, _ time: TimeInterval) -> Bool {
-            trigger.moved(to: point, at: time, screen: screen)
+            trigger.moved(to: point, at: time, screen: screen, mode: .gesture)
         }
         for i in 0...8 {
             let point = CGPoint(x: -950 + i * 45, y: 450)
@@ -124,7 +160,36 @@ struct DropShelfTests {
                       CGPoint(x: -760, y: 1098), CGPoint(x: -680, y: 202)] {
             #expect(move(point, 3))
             let visible = screen.insetBy(dx: 0, dy: 30)
-            #expect(visible.contains(ShelfTrigger.frame(near: point, size: CGSize(width: 314, height: 200), visibleFrame: visible)))
+            let frame = ShelfTrigger.frame(near: point, size: CGSize(width: 314, height: 200),
+                                           visibleFrame: visible, mode: .gesture)
+            #expect(visible.contains(frame))
+        }
+    }
+
+    @Test("文件倒序送达时普通项仍在原位，暂存架和粘贴栈按拖入顺序排列")
+    func promisedFileOrder() async throws {
+        try await withController { controller, _, directory in
+            let files = try ["A", "B"].map { name in
+                let url = directory.appendingPathComponent(name)
+                try Data(name.utf8).write(to: url)
+                return try ShelfItem.file(url, bundleID: nil)
+            }
+            let text = ShelfItem.text("中间项", bundleID: nil)
+            let batch = ShelfDropBatch([nil, text, nil])
+            #expect(batch.finish(files[1], at: 2, names: ["B"]) == nil)
+            let result = try #require(batch.finish(files[0], at: 0, names: ["A"]))
+            let ids = [files[0].id, text.id, files[1].id]
+            #expect(controller.dropShelf.append(result))
+            #expect(controller.dropShelf.items.map(\.id) == ids)
+            controller.dropShelf.enqueue()
+            #expect(controller.pasteStack.items.map(\.id) == ids)
+
+            let legacy = ShelfDropBatch([nil, nil])
+            #expect(legacy.finish(files[1], at: 0, names: ["A", "B"]) == nil)
+            #expect(legacy.finish(nil, at: 1, names: []) == nil)
+            let remaining = try #require(legacy.finish(files[0], at: 0, names: ["A", "B"]))
+            #expect(remaining.map(\.id) == files.map(\.id))
+            #expect(legacy.failed)
         }
     }
 

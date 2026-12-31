@@ -62,6 +62,7 @@ modaPaste automatically classifies and deduplicates (via SHA-256 content hash) e
 - **Quick Look (`Space`)**: Press `Space` (or `⌘Y`) on the selected item for a large preview window with auto pretty-printed JSON, monospace code inspection, image color space (e.g. Display P3 / sRGB), and direct transform actions.
 - **Bottom shelf or list**: Browse history as a row of cards along the bottom of the screen (default), or switch to the list layout centered on screen, near the cursor, or anchored to the menu bar icon, with an optional live preview pane.
 - **Selection first**: The latest item is selected as soon as the panel opens. Use the arrow keys, `Return`, or `Space` right away, and just start typing to search.
+- **Drop Shelf**: Choose **Settings → Clipboard → Drop Shelf → When dragging** to show the shelf beside the pointer as you drag. You can also keep the default shake or screen-edge gesture, or open it manually from the menu bar.
 
 ### Developer Workflows: Transforms & Paste Stack
 

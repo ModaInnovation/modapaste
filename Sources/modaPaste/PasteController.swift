@@ -196,9 +196,9 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
     let library: ClipboardLibrary
     let pasteStack = PasteStack()
     lazy var dropShelf = DropShelf(controller: self)
-    @Published var automaticShelf: Bool {
+    @Published var shelfTriggerMode: ShelfTriggerMode {
         didSet {
-            defaults.set(automaticShelf, forKey: DropShelf.automaticKey)
+            defaults.set(shelfTriggerMode.rawValue, forKey: ShelfTriggerMode.storageKey)
             dropShelf.updateMonitoring()
         }
     }
@@ -329,7 +329,7 @@ final class PasteController: NSObject, ObservableObject, NSApplicationDelegate {
         sleepNanoseconds: @escaping @Sendable (UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0) }
     ) {
         self.defaults = defaults
-        self.automaticShelf = defaults.object(forKey: DropShelf.automaticKey) as? Bool ?? true
+        self.shelfTriggerMode = ShelfTriggerMode.load(from: defaults)
         self.library = library ?? ClipboardLibrary(defaults: defaults)
         self.hotKeys = hotKeys ?? PasteHotKeyAction.makeCenter(defaults: defaults)
         self.diagnostics = diagnostics
