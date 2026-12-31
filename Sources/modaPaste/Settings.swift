@@ -137,13 +137,12 @@ private struct ClipboardPreferences: View {
         }
 
         ModaSettingsSection(tr("暂存架", "Drop Shelf")) {
-            ModaSettingRow(
-                tr("拖动时自动显示", "Show automatically while dragging"), "tray.full",
-                detail: tr("拖着内容摇动鼠标或靠近屏幕边缘。也可从菜单栏打开暂存架。",
-                           "Shake the pointer or approach a screen edge while dragging. You can also open the shelf from the menu bar.")
-            ) {
-                Toggle(tr("拖动时自动显示", "Show automatically while dragging"), isOn: $controller.automaticShelf)
-                    .labelsHidden()
+            ModaSettingRow(tr("显示方式", "Show shelf"), "tray.full", detail: controller.shelfTriggerMode.detail) {
+                ModaMenuPicker(
+                    tr("显示方式", "Show shelf"),
+                    selection: $controller.shelfTriggerMode,
+                    options: ShelfTriggerMode.allCases
+                ) { $0.title }
             }
         }
 

@@ -1,5 +1,37 @@
 import AppKit
+import ModaAppCore
 import ModaDesign
+
+enum ShelfTriggerMode: String, CaseIterable {
+    case onDrag, gesture, manual
+
+    static let storageKey = "modaPaste.shelfTriggerMode"
+
+    static func load(from defaults: UserDefaults) -> Self {
+        if let value = defaults.string(forKey: storageKey), let mode = Self(rawValue: value) {
+            return mode
+        }
+        // 旧版开启自动显示时，仍需摇动鼠标或靠近屏幕边缘。
+        let automatic = defaults.object(forKey: "modaPaste.autoShowDropShelf") as? Bool
+        return automatic == false ? .manual : .gesture
+    }
+
+    var title: String {
+        switch self {
+        case .onDrag: tr("拖动即显示", "When dragging")
+        case .gesture: tr("摇动或靠边", "Shake or screen edge")
+        case .manual: tr("仅手动", "Manual only")
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .onDrag: tr("拖起内容时，暂存架出现在指针旁。", "The shelf appears beside the pointer when you start dragging an item.")
+        case .gesture: tr("拖动时摇一摇鼠标或靠近屏幕边缘。", "Shake the pointer or drag to a screen edge.")
+        case .manual: tr("从菜单栏选择「打开暂存架」。", "Choose Open Drop Shelf from the menu bar.")
+        }
+    }
+}
 
 struct ShelfTrigger {
     private var anchor: CGPoint?
@@ -7,7 +39,8 @@ struct ShelfTrigger {
     private var reversals = 0
     private var started: TimeInterval = 0
 
-    mutating func moved(to point: CGPoint, at time: TimeInterval, screen: CGRect) -> Bool {
+    mutating func moved(to point: CGPoint, at time: TimeInterval, screen: CGRect, mode: ShelfTriggerMode) -> Bool {
+        guard mode == .gesture else { return mode == .onDrag }
         if !screen.insetBy(dx: 20, dy: 20).contains(point) { return true }
         guard let anchor, time - started < 0.75 else {
             self.anchor = point
@@ -28,7 +61,10 @@ struct ShelfTrigger {
         return reversals >= 2
     }
 
-    static func frame(near point: CGPoint, size: CGSize, visibleFrame: CGRect) -> CGRect {
+    static func frame(near point: CGPoint, size: CGSize, visibleFrame: CGRect, mode: ShelfTriggerMode) -> CGRect {
+        if mode == .onDrag {
+            return ModaPanelPlacement.cursorFrame(size: size, cursor: point, offset: CGPoint(x: 24, y: -24), in: visibleFrame)
+        }
         let origin = CGPoint(x: point.x - size.width / 2, y: point.y - size.height / 2)
         return ModaPanelPlacement.clamp(origin, size: size, in: visibleFrame)
     }
@@ -40,6 +76,7 @@ final class ShelfDragMonitor {
     private var monitor: Any?
     private let board = NSPasteboard(name: .drag)
     private var initialCount: Int?
+    private var pendingDragCheck: DispatchWorkItem?
     private var initialWindow: CGWindowID = kCGNullWindowID
     private var initialBundleID: String?
     private var trigger = ShelfTrigger()
@@ -86,25 +123,50 @@ final class ShelfDragMonitor {
             beginDrag(window: CGWindowID(exactly: window) ?? kCGNullWindowID,
                       frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
         case .leftMouseDragged:
-            guard shelf?.automatic == true, let initialCount, board.changeCount != initialCount,
-                  board.availableType(from: ShelfItem.dragTypes) != nil else { return }
-            moved(to: NSEvent.mouseLocation)
+            guard let shelf, shelf.triggerMode != .manual, initialCount != nil else { return }
+            if hasDraggedContent {
+                moved(to: NSEvent.mouseLocation)
+            } else if shelf.triggerMode == .onDrag {
+                checkAfterDragStarts()
+            }
         case .leftMouseUp:
             endDrag()
         default: break
         }
     }
 
+    private var hasDraggedContent: Bool {
+        guard let initialCount, board.changeCount != initialCount else { return false }
+        return board.availableType(from: ShelfItem.dragTypes) != nil
+    }
+
+    // 首次移动可能早于来源应用写入拖放数据，停住指针时也要能显示。
+    private func checkAfterDragStarts() {
+        guard pendingDragCheck == nil else { return }
+        let check = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingDragCheck = nil
+            guard self.shelf?.triggerMode == .onDrag, NSEvent.pressedMouseButtons & 1 != 0,
+                  self.hasDraggedContent else { return }
+            self.moved(to: NSEvent.mouseLocation)
+        }
+        pendingDragCheck = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: check)
+    }
+
     func moved(to point: CGPoint) {
-        guard monitor != nil, shelf?.automatic == true,
+        guard monitor != nil, let shelf,
               let screen = ModaFloatingPanel.activeScreen(for: point), presentedScreen != screen,
-              trigger.moved(to: point, at: ProcessInfo.processInfo.systemUptime, screen: screen.frame) else { return }
+              trigger.moved(to: point, at: ProcessInfo.processInfo.systemUptime, screen: screen.frame,
+                            mode: shelf.triggerMode) else { return }
         presentedScreen = screen
         trigger = ShelfTrigger()
-        shelf?.show(near: point, automatic: true)
+        shelf.show(near: point, automatic: true)
     }
 
     func endDrag() {
+        pendingDragCheck?.cancel()
+        pendingDragCheck = nil
         if presentedScreen != nil { shelf?.finishAutomaticPresentation() }
         initialCount = nil
         initialWindow = kCGNullWindowID

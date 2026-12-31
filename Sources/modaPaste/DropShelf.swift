@@ -6,12 +6,12 @@ import SwiftUI
 
 @MainActor
 final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingDestination, NSDraggingSource {
-    static let automaticKey = "modaPaste.autoShowDropShelf"
     let monitor = ShelfDragMonitor()
     private weak var controller: PasteController?
     private(set) var panel: ShelfPanel?
     private var preview: ShelfPanel?
     private var automaticPresentation = false
+    private var pendingDismissal: DispatchWorkItem?
     private var generation = 0
     private var drag: (items: [ShelfItem], fromShelf: Bool)?
     private var focusTarget: NSRunningApplication?
@@ -34,15 +34,16 @@ final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingD
         selection.isEmpty ? items : items.filter { selection.contains($0.id) }
     }
 
-    var automatic: Bool { controller?.automaticShelf == true }
+    var triggerMode: ShelfTriggerMode { controller?.shelfTriggerMode ?? .manual }
 
     func updateMonitoring() {
         // 手动打开时也要记录拖动起点，关闭自动呼出只影响手势触发。
-        if automatic || panel != nil { monitor.start(self) } else { monitor.stop() }
+        if triggerMode != .manual || panel != nil { monitor.start(self) } else { monitor.stop() }
     }
 
     func show(near point: CGPoint = NSEvent.mouseLocation, automatic: Bool = false) {
         guard let screen = ModaFloatingPanel.activeScreen(for: point) else { return }
+        pendingDismissal?.cancel()
         if panel == nil {
             let panel = ShelfPanel(contentSize: size, cornerRadius: PastePanel.panelCornerRadius,
                                    dismissOnResignKey: false, dismissOnOutsideClick: false) {
@@ -58,8 +59,11 @@ final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingD
         guard let panel else { return }
         panel.allowsKeyFocus = !automatic || panel.isKeyWindow
         automaticPresentation = automatic && (!panel.isVisible || automaticPresentation)
-        if !(locked && panel.isVisible && panel.screen == screen && automatic) {
-            panel.setFrame(ShelfTrigger.frame(near: point, size: size, visibleFrame: screen.visibleFrame), display: true)
+        let keepPosition = automatic && panel.isVisible && panel.screen == screen && (locked || triggerMode == .onDrag)
+        if !keepPosition {
+            let frame = ShelfTrigger.frame(near: point, size: size, visibleFrame: screen.visibleFrame,
+                                           mode: automatic ? triggerMode : .manual)
+            panel.setFrame(frame, display: true)
         }
         panel.show(makeKey: !automatic)
     }
@@ -75,13 +79,15 @@ final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingD
     }
 
     func hide() {
+        pendingDismissal?.cancel()
+        pendingDismissal = nil
         preview?.dismiss()
         preview = nil
-        panel?.dismiss()
+        panel?.close()
         panel = nil
         focusTarget = nil
         incomingBundleID = nil
-        if !automatic { monitor.stop() }
+        if triggerMode == .manual { monitor.stop() }
         targeted = false
         automaticPresentation = false
     }
@@ -94,10 +100,13 @@ final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingD
 
     func finishAutomaticPresentation() {
         guard automaticPresentation else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        pendingDismissal?.cancel()
+        let dismissal = DispatchWorkItem { [weak self] in
             guard let self, self.automaticPresentation, self.items.isEmpty, !self.locked else { return }
             self.hide()
         }
+        pendingDismissal = dismissal
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: dismissal)
     }
 
     func selectAll() { selection = Set(items.map(\.id)) }
@@ -253,26 +262,34 @@ final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingD
                                           filterSensitiveContent: library.filterSensitiveContent,
                                           customIgnoredBundleIDs: Set(library.ignoredBundleIDs)) else { return false }
         do {
-            let promises = board.readObjects(forClasses: [NSFilePromiseReceiver.self]) as? [NSFilePromiseReceiver] ?? []
-            let values = board.pasteboardItems ?? []
-            let regular = promises.isEmpty ? values : values.filter { value in
-                !value.types.contains { NSFilePromiseReceiver.readableDraggedTypes.contains($0.rawValue) }
+            // 每个拖放项只读一次，让普通内容和异步文件共用原始下标。
+            let values = board.readObjects(forClasses: [NSFilePromiseReceiver.self, NSPasteboardItem.self]) ?? []
+            var promises: [(index: Int, receiver: NSFilePromiseReceiver)] = []
+            let ready = try values.enumerated().map { index, value -> ShelfItem? in
+                if let receiver = value as? NSFilePromiseReceiver {
+                    promises.append((index, receiver))
+                    return nil
+                }
+                guard let value = value as? NSPasteboardItem else { throw CocoaError(.fileReadUnknown) }
+                return try ShelfItem.read(value, bundleID: bundleID)
             }
-            let batch = try regular.map { try ShelfItem.read($0, bundleID: bundleID) }
-            let folder = promises.isEmpty ? nil : try ShelfFolder()
-            if !batch.isEmpty && !append(batch) { return false }
-            guard let folder else { return !batch.isEmpty }
+            let regular = ready.compactMap { $0 }
+            guard !promises.isEmpty else { return append(regular) }
+            guard regular.allSatisfy({ library.allowsTransfer($0.item) }) else { return false }
+            let folder = try ShelfFolder()
+            let batch = ShelfDropBatch(ready)
             automaticPresentation = false
             let current = generation
-            for promise in promises {
+            for (index, promise) in promises {
                 promise.receivePromisedFiles(atDestination: folder.url, options: [:], operationQueue: .main) {
                     [weak self] url, error in
                     MainActor.assumeIsolated {
                         guard let self, self.generation == current else { return }
-                        guard error == nil, let entry = try? ShelfItem.file(url, bundleID: bundleID, in: folder),
-                              self.append([entry]) else {
+                        let entry = error == nil ? (try? ShelfItem.file(url, bundleID: bundleID, in: folder)) : nil
+                        guard let ordered = batch.finish(entry, at: index, names: promise.fileNames) else { return }
+                        let accepted = self.append(ordered)
+                        if !accepted || batch.failed {
                             self.controller?.showShelfMessage(tr("无法接收文件", "Could not receive file"), warning: true)
-                            return
                         }
                     }
                 }
@@ -324,6 +341,10 @@ final class DropShelf: NSObject, ObservableObject, NSWindowDelegate, NSDraggingD
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, willBeginAt point: NSPoint) {
+        if drag?.fromShelf == false && triggerMode == .onDrag { monitor.moved(to: point) }
     }
 
     func draggingSession(_ session: NSDraggingSession, movedTo point: NSPoint) {

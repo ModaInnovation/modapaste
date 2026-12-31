@@ -1,6 +1,39 @@
 import AppKit
 import UniformTypeIdentifiers
 
+/// 按拖入顺序留位。回调全部结束后一次提交，失败的文件不阻塞同批其他内容。
+@MainActor
+final class ShelfDropBatch {
+    private var slots: [[ShelfItem?]]
+    private var pending: Int
+    private(set) var failed = false
+
+    init(_ entries: [ShelfItem?]) {
+        slots = entries.map { entry in
+            guard let entry else { return [] }
+            return [entry]
+        }
+        pending = slots.count { $0.isEmpty }
+    }
+
+    func finish(_ entry: ShelfItem?, at index: Int, names: [String]) -> [ShelfItem]? {
+        if entry == nil { failed = true }
+        slots[index].append(entry)
+        // 旧式拖放可能用一个接收器承诺多个文件，实际文件名在开始接收后才可用。
+        guard slots[index].count == max(1, names.count) else { return nil }
+        if names.count > 1 {
+            func position(_ value: ShelfItem?) -> Int {
+                guard let name = value?.url?.lastPathComponent else { return names.count }
+                return names.firstIndex(of: name) ?? names.count
+            }
+            slots[index].sort { position($0) < position($1) }
+        }
+        pending -= 1
+        guard pending == 0 else { return nil }
+        return slots.joined().compactMap { $0 }
+    }
+}
+
 /// 只有此对象创建的目录可被清理。暂存架、拖动会话、剪贴板和粘贴栈各自持有引用。
 final class ShelfFolder: Sendable {
     private static let root = FileManager.default.temporaryDirectory
