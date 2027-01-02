@@ -54,6 +54,7 @@ struct ShelfDragArea: NSViewRepresentable {
 
 struct ShelfView: View {
     @ObservedObject var shelf: DropShelf
+    private static let dragInset: CGFloat = 8
 
     var body: some View {
         VStack(spacing: 0) {
@@ -71,6 +72,7 @@ struct ShelfView: View {
                 IconAction(title: tr("收起（Esc）", "Hide (Esc)"), symbol: "xmark") { shelf.hide() }
             }
             .padding(.horizontal, 12).frame(height: 42)
+            .contentShape(Rectangle())
             .gesture(WindowDragGesture())
 
             if shelf.items.isEmpty {
@@ -90,8 +92,8 @@ struct ShelfView: View {
                                 ShelfRow(shelf: shelf, entry: entry)
                             }
                         }
-                        .padding(.horizontal, 8)
                     }
+                    .padding(.horizontal, Self.dragInset)
                     .onChange(of: shelf.selection) { _, ids in
                         if let id = ids.first, ids.count == 1 { reader.scrollTo(id) }
                     }
@@ -106,12 +108,19 @@ struct ShelfView: View {
         .font(.system(size: 13))
         .foregroundStyle(ModaTheme.textPrimary)
         .background(ModaTheme.canvas.opacity(0.58))
+        .overlay(alignment: .leading) { dragHandle.frame(width: Self.dragInset) }
+        .overlay(alignment: .trailing) { dragHandle.frame(width: Self.dragInset) }
+        .overlay(alignment: .bottom) { dragHandle.frame(height: Self.dragInset) }
         .overlay {
             if shelf.targeted {
                 RoundedRectangle(cornerRadius: PastePanel.panelCornerRadius)
                     .strokeBorder(ModaTheme.accentFill, lineWidth: 2).allowsHitTesting(false)
             }
         }
+    }
+
+    private var dragHandle: some View {
+        Color.clear.contentShape(Rectangle()).gesture(WindowDragGesture())
     }
 
     private var controls: some View {
